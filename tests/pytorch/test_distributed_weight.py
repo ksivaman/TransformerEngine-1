@@ -4,15 +4,19 @@
 
 """Tests for the GTP-agnostic DistributedWeight protocol, dispatchers, and module dispatch.
 
-The first half exercises TE's weight-parallelism extension point in isolation, with
-a tiny in-repo ``FakeDistributedWeight`` stub standing in for a real implementer
-(e.g. Megatron's GTPShardedParam). No GPU, process group, or Megatron import is
-required: the whole contract lives in TE and is verified against the fake.
+Protocol and serialization tests use CPU stubs; module integration tests require CUDA.
+No process group or Megatron import is required.
 
-The second half checks that ``Linear`` / ``LayerNormLinear`` / ``GroupedLinear`` keep the
+Module tests check that ``Linear`` / ``LayerNormLinear`` / ``GroupedLinear`` keep the
 distributed-weight path in backward when saved-tensor hooks are installed (directly, or via
 non-reentrant activation checkpointing); see the notes above those tests.
+
+LayerNormLinear fused-gradient tests check None gradients and accumulation. Their fixture
+keeps ``main_grad`` the same shape as the parameter and uses ``grad_buffer()`` for separate
+GEMM scratch that is finalized into ``main_grad``.
 """
+
+import importlib
 
 import pytest
 import torch
@@ -20,6 +24,7 @@ from torch.autograd.graph import saved_tensors_hooks
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 import transformer_engine.pytorch as te
+from transformer_engine.common.recipe import MXFP8BlockScaling
 from transformer_engine.pytorch.distributed_weight import (
     DistributedWeight,
     is_distributed_weight,
@@ -32,6 +37,7 @@ from transformer_engine.pytorch.module.grouped_linear import (
     is_module_grouped_tensor_path_supported,
 )
 from transformer_engine.pytorch.quantized_tensor import (
+    QuantizedTensor,
     prepare_for_saving,
     restore_from_func_ctx,
     restore_from_saved,
@@ -530,3 +536,200 @@ def test_grouped_linear_distributed_weight_under_saved_tensor_hooks(
     _check_dist_path_kept(
         module, names, leader, reference, ref_leader, out, ref_out, x, ref_x, fuse_wgrad, mode
     )
+
+
+@pytest.mark.parametrize(
+    "module_type", ["Linear", "LayerNormLinear", "GroupedLinear-split", "GroupedLinear-grouped"]
+)
+@pytest.mark.parametrize("is_first_microbatch", [None, True], ids=["no-cache", "cache-weight"])
+def test_forward_skips_columnwise_quantization_of_distributed_weight(
+    monkeypatch, module_type, is_first_microbatch
+):
+    """Forward must quantize a distributed BF16 weight rowwise only and never cache it.
+
+    As with FSDP2, the forward copy is never used for dgrad: backward re-materializes the weight
+    and quantizes it columnwise itself, so a forward columnwise copy is wasted work and memory,
+    and caching the gathered workspace would hold a transient copy across microbatches.
+    A plain weight must still get both usages and cache its workspace when requested.
+    """
+    _skip_without_cuda()
+    available, reason = te.is_mxfp8_available(return_reason=True)
+    if not available:
+        pytest.skip(f"MXFP8 unavailable: {reason}")
+    recipe = MXFP8BlockScaling()
+    grouped = module_type.startswith("GroupedLinear")
+    if module_type == "GroupedLinear-grouped" and not is_module_grouped_tensor_path_supported(
+        recipe, DTYPE
+    ):
+        pytest.skip("native grouped-tensor path unsupported on this device / cuBLASLt")
+
+    num_gemms = 2
+    names = [f"weight{i}" for i in range(num_gemms)] if grouped else ["weight"]
+    impl_name = {"Linear": "linear", "LayerNormLinear": "layernorm_linear"}.get(
+        module_type, "grouped_linear"
+    )
+    impl = importlib.import_module(f"transformer_engine.pytorch.module.{impl_name}")
+    m_splits = torch.full((num_gemms,), TOKENS, dtype=torch.int64, device=DEVICE)
+    extra_args = (m_splits,) if grouped else ()
+
+    def make():
+        kwargs = dict(bias=False, device=DEVICE, params_dtype=DTYPE, fuse_wgrad_accumulation=True)
+        if grouped:
+            return te.GroupedLinear(
+                num_gemms,
+                IN_F,
+                OUT_F,
+                use_grouped_tensor=module_type == "GroupedLinear-grouped",
+                **kwargs,
+            )
+        return getattr(te, module_type)(IN_F, OUT_F, **kwargs)
+
+    # Record the columnwise usage requested whenever forward quantizes a high-precision weight.
+    record = [False]
+    forward_columnwise = []
+    original_quantize_weight = impl.quantize_weight
+
+    def spy(*, tensor=None, quantizer=None, **kw):
+        if record[0] and not isinstance(tensor, QuantizedTensor):
+            forward_columnwise.append(quantizer.columnwise_usage)
+        return original_quantize_weight(tensor=tensor, quantizer=quantizer, **kw)
+
+    monkeypatch.setattr(impl, "quantize_weight", spy)
+
+    def run(module, x):
+        record[0] = True
+        with te.autocast(enabled=True, recipe=recipe):
+            out = module(x, *extra_args, is_first_microbatch=is_first_microbatch)
+        record[0] = False
+        out.sum().backward()
+        return out
+
+    torch.manual_seed(0)
+    module, reference = make(), make()
+    reference.load_state_dict(module.state_dict())
+    for name in names:
+        w = getattr(reference, name)
+        w.main_grad = torch.zeros((OUT_F, IN_F), dtype=torch.float32, device=DEVICE)
+        w.grad_added_to_main_grad = False
+    leader = _install_fakes(module, names, fuse_wgrad=True)
+
+    tokens = num_gemms * TOKENS if grouped else TOKENS
+    x = torch.randn(tokens, IN_F, dtype=DTYPE, device=DEVICE, requires_grad=True)
+    ref_x = x.detach().clone().requires_grad_(True)
+
+    ref_out = run(reference, ref_x)
+    assert forward_columnwise and all(forward_columnwise), "plain weight lost columnwise usage"
+    assert bool(reference._fp8_workspaces) == (is_first_microbatch is not None)
+    forward_columnwise.clear()
+    out = run(module, x)
+    assert forward_columnwise, "forward did not quantize the distributed weight"
+    assert not any(forward_columnwise), "forward quantized the distributed weight columnwise"
+    assert not module._fp8_workspaces, "distributed weight cached its FP8 workspace"
+
+    assert leader.calls["fwd"] > 0 and leader.calls["bwd"] > 0 and leader.calls["finalize"] > 0
+    # Power-of-two scales commute exactly with MXFP8 block scaling.
+    torch.testing.assert_close(out.float(), FWD_SCALE * ref_out.float())
+    torch.testing.assert_close(x.grad.float(), BWD_SCALE * ref_x.grad.float())
+
+
+class _ShardedWeight(torch.nn.Parameter):
+    """Keep parameter and main_grad shapes equal, with separate GEMM scratch."""
+
+    is_distributed_weight = True
+
+    def __new__(cls, full_weight, shards):
+        shard = full_weight[: full_weight.shape[0] // shards].clone()
+        return super().__new__(cls, shard, requires_grad=True)
+
+    def __init__(self, full_weight, shards):
+        self.full_weight = full_weight.detach().clone()
+        self.main_grad = torch.zeros(self.shape, dtype=torch.float32, device=self.device)
+        self.scratch = torch.empty_like(self.full_weight, dtype=torch.float32)
+        self.grad_added_to_main_grad = False
+        self.calls = {"forward": 0, "backward": 0, "finalize": 0}
+
+    def materialize_group_for_forward(self):
+        self.calls["forward"] += 1
+        return self.full_weight.detach().requires_grad_(True)
+
+    def materialize_group_for_backward(self):
+        self.calls["backward"] += 1
+        return self.full_weight.detach().requires_grad_(True)
+
+    def grad_buffer(self):
+        """Return GEMM scratch, not the parameter main_grad buffer."""
+        return self.scratch
+
+    def finalize_group_grads(self, gradient):
+        self.calls["finalize"] += 1
+        assert gradient.shape == self.full_weight.shape
+        self.main_grad.add_(gradient[: self.shape[0]])
+        return torch.zeros(self.shape, dtype=self.dtype, device=self.device)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("shards", [1, 2])
+@pytest.mark.parametrize("zero_out_wgrad", [False, True])
+@pytest.mark.parametrize("normalization", ["LayerNorm", "RMSNorm"])
+def test_layernorm_linear_fused_ddp_returns_none(shards, zero_out_wgrad, normalization):
+    """Check None hooks and real gradient accumulation over two microbatches."""
+    torch.manual_seed(271828)
+    module, reference = (
+        te.LayerNormLinear(
+            128,
+            256,
+            normalization=normalization,
+            bias=False,
+            fuse_wgrad_accumulation=True,
+            params_dtype=torch.bfloat16,
+            device="cuda",
+        )
+        for _ in range(2)
+    )
+    reference.load_state_dict(module.state_dict())
+    module.weight = _ShardedWeight(module.weight.detach(), shards)
+    reference.weight.main_grad = torch.zeros_like(reference.weight, dtype=torch.float32)
+    reference.weight.grad_added_to_main_grad = False
+    for weight in (module.weight, reference.weight):
+        weight.zero_out_wgrad = zero_out_wgrad
+
+    observed_gradients = []
+
+    def observe_gradient(gradient):
+        observed_gradients.append(gradient)
+        return gradient
+
+    module.weight.register_hook(observe_gradient)
+    for microbatch in range(2):
+        inputs = torch.randn(16, 128, device="cuda", dtype=torch.bfloat16)
+        actual_input = inputs.clone().requires_grad_(True)
+        reference_input = inputs.clone().requires_grad_(True)
+        module.weight.grad_added_to_main_grad = False
+        actual_output = module(actual_input, is_first_microbatch=microbatch == 0)
+        reference_output = reference(reference_input, is_first_microbatch=microbatch == 0)
+        actual_output.float().square().mean().backward()
+        reference_output.float().square().mean().backward()
+
+        for actual, expected in (
+            (actual_output, reference_output),
+            (actual_input.grad, reference_input.grad),
+            (module.weight.main_grad, reference.weight.main_grad[: module.weight.shape[0]]),
+            (module.layer_norm_weight.grad, reference.layer_norm_weight.grad),
+        ):
+            torch.testing.assert_close(actual.float(), expected.float(), rtol=1e-5, atol=1e-5)
+        if normalization == "LayerNorm":
+            torch.testing.assert_close(
+                module.layer_norm_bias.grad.float(),
+                reference.layer_norm_bias.grad.float(),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+        assert module.weight.grad_added_to_main_grad
+        assert module.weight.main_grad.shape == module.weight.shape
+        assert module.weight.scratch.shape == reference.weight.shape
+        assert observed_gradients[-1] is None
+        assert module.weight.grad is None
+        assert reference.weight.grad is None
+
+    assert module.weight.calls == {"forward": 2, "backward": 2, "finalize": 2}
+    assert observed_gradients == [None, None]

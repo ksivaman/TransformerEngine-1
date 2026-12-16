@@ -13,6 +13,7 @@ import random
 import sys
 import types
 from typing import Optional
+from unittest.mock import Mock
 
 import pytest
 
@@ -25,9 +26,6 @@ from transformer_engine.pytorch.ops.fuser import OperationFuser
 from transformer_engine.pytorch.ops._common import is_quantized_tensor
 from transformer_engine.pytorch.ops.fused.grouped_mlp import (
     GroupedMLP_CuTeGEMMGLU,
-    _cudnn_frontend_supports_grouped_gemm_situglu,
-    _cudnn_frontend_supports_grouped_gemm_srelu,
-    _cudnn_frontend_version_at_least,
     _cudnn_frontend_version_supported,
     is_glu_activation,
 )
@@ -47,6 +45,7 @@ from transformer_engine.pytorch import (
     is_bf16_available,
 )
 from transformer_engine.pytorch.tensor.grouped_tensor import GroupedTensor
+from transformer_engine.pytorch.triton.nvfp4_dglu_amax import NVFP4_RHT_AMAX_BOUND
 from transformer_engine.pytorch.utils import get_device_compute_capability
 import transformer_engine_torch as tex
 
@@ -128,6 +127,7 @@ if mxfp8_available:
     _quantization_list.append("mxfp8")
 if nvfp4_available:
     _quantization_list.append("nvfp4")
+    _quantization_list.append("nvfp4_row_scaled")
     _quantization_list.append("nvfp4_4over6")
 
 # Quantization recipes supported by grouped MLP fused op
@@ -147,47 +147,76 @@ def _reset_rng_states_per_test():
     yield
 
 
-@pytest.mark.parametrize(
-    "unsupported_wrapper",
-    (
-        "grouped_gemm_glu_wrapper_sm100",
-        "grouped_gemm_dglu_wrapper_sm100",
-        "grouped_gemm_glu_hadamard_wrapper_sm100",
-    ),
-)
-def test_cudnn_frontend_situglu_feature_detection(monkeypatch, unsupported_wrapper: str) -> None:
-    """Require SiTU-GLU support from every cuDNN wrapper used by grouped MLP."""
-
-    def _with_situglu(*, situ_beta1=4.0, situ_beta2=25.0):
-        del situ_beta1, situ_beta2
-
-    def _without_situglu():
-        return None
-
-    fake_cudnn = types.ModuleType("cudnn")
-    fake_cudnn.grouped_gemm_glu_wrapper_sm100 = _with_situglu
-    fake_cudnn.grouped_gemm_dglu_wrapper_sm100 = _with_situglu
-    fake_cudnn.grouped_gemm_glu_hadamard_wrapper_sm100 = _with_situglu
-    monkeypatch.setitem(sys.modules, "cudnn", fake_cudnn)
-    try:
-        _cudnn_frontend_supports_grouped_gemm_situglu.cache_clear()
-        assert _cudnn_frontend_supports_grouped_gemm_situglu()
-
-        setattr(fake_cudnn, unsupported_wrapper, _without_situglu)
-        _cudnn_frontend_supports_grouped_gemm_situglu.cache_clear()
-        assert not _cudnn_frontend_supports_grouped_gemm_situglu()
-    finally:
-        _cudnn_frontend_supports_grouped_gemm_situglu.cache_clear()
-
-
 def _clear_grouped_glu_kernel_caches() -> None:
     """Clear cached cuDNN wrapper lookups after tests monkeypatch them."""
     fused_cls = te.ops.fused.GroupedMLP_CuTeGEMMGLU
-    _cudnn_frontend_supports_grouped_gemm_situglu.cache_clear()
     fused_cls.is_supported.cache_clear()
     fused_cls.grouped_gemm_activation_kernel.cache_clear()
     fused_cls.grouped_gemm_act_hadamard_kernel.cache_clear()
+    fused_cls.grouped_gemm_act_hadamard_quant_kernel.cache_clear()
     fused_cls.grouped_gemm_dactivation_kernel.cache_clear()
+    bf16_cls = te.ops.fused.GroupedMLP_CuTeGEMMGLUBf16
+    bf16_cls.is_supported.cache_clear()
+    bf16_cls.grouped_gemm_activation_kernel.cache_clear()
+    bf16_cls.grouped_gemm_dactivation_kernel.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "missing", ("forward", "backward", "forward_tensor", "backward_tensor", None)
+)
+@pytest.mark.parametrize("precision", ("bf16", "mxfp8", "nvfp4"))
+def test_uninterleaved_glu_feature_detection(monkeypatch, missing, precision) -> None:
+    """Gate/up fusion needs both natural tensor ranks and channel-order support."""
+    fake_cudnn = types.ModuleType("cudnn")
+    for direction, name in (
+        ("forward", "grouped_gemm_glu_wrapper_sm100"),
+        ("backward", "grouped_gemm_dglu_wrapper_sm100"),
+    ):
+        wrapper = types.SimpleNamespace(
+            supports_canonical_layouts=missing != f"{direction}_tensor",
+            supports_bf16_canonical_layouts=missing != f"{direction}_tensor",
+        )
+        if direction != missing:
+            wrapper.supports_glu_layouts = ("interleaved_32", "gate_then_up")
+            wrapper.supports_gate_then_up_precisions = (precision,)
+        setattr(fake_cudnn, name, wrapper)
+    monkeypatch.setitem(sys.modules, "cudnn", fake_cudnn)
+    monkeypatch.setattr(grouped_mlp_module, "get_device_compute_capability", lambda: (10, 0))
+    assert grouped_mlp_module._cudnn_frontend_supports_gate_then_up(precision) == (missing is None)
+    assert not grouped_mlp_module._cudnn_frontend_supports_gate_then_up("unsupported")
+    monkeypatch.setattr(grouped_mlp_module, "get_device_compute_capability", lambda: (10, 7))
+    assert not grouped_mlp_module._cudnn_frontend_supports_gate_then_up(precision)
+    # An old FE must still fall back on Rubin, even if Blackwell is supported.
+    for name in ("grouped_gemm_glu_wrapper_sm100", "grouped_gemm_dglu_wrapper_sm100"):
+        getattr(fake_cudnn, name).supports_gate_then_up_archs = ((10, 0), (10, 3), (10, 7))
+    assert grouped_mlp_module._cudnn_frontend_supports_gate_then_up(precision) == (missing is None)
+
+
+@pytest.mark.parametrize("missing", (None, "forward", "backward"))
+def test_uninterleaved_glu_ue5m3_feature_detection(monkeypatch, missing):
+    """Uninterleaved NVFP4 capability alone does not qualify UE5M3."""
+    fake_cudnn = types.ModuleType("cudnn")
+    for direction, name in (
+        ("forward", "grouped_gemm_glu_wrapper_sm100"),
+        ("backward", "grouped_gemm_dglu_wrapper_sm100"),
+    ):
+        wrapper = types.SimpleNamespace(
+            supports_canonical_layouts=True,
+            supports_glu_layouts=("interleaved_32", "gate_then_up"),
+            supports_gate_then_up_precisions=("nvfp4",),
+            supports_gate_then_up_archs=((10, 0), (10, 3), (10, 7)),
+        )
+        if direction != missing:
+            wrapper.supports_gate_then_up_sf_fp8_dtype_overrides = ("e5m3",)
+        setattr(fake_cudnn, name, wrapper)
+    monkeypatch.setitem(sys.modules, "cudnn", fake_cudnn)
+    monkeypatch.setattr(grouped_mlp_module, "get_device_compute_capability", lambda: (10, 7))
+    assert grouped_mlp_module._cudnn_frontend_supports_gate_then_up("nvfp4")
+    assert grouped_mlp_module._cudnn_frontend_supports_gate_then_up("nvfp4", "e5m3") == (
+        missing is None
+    )
+    monkeypatch.setattr(grouped_mlp_module, "get_device_compute_capability", lambda: (10, 0))
+    assert not grouped_mlp_module._cudnn_frontend_supports_gate_then_up("nvfp4", "e5m3")
 
 
 @pytest.fixture
@@ -201,17 +230,39 @@ def traced_cudnn_grouped_glu_wrappers(monkeypatch):
     original_fwd = cudnn.grouped_gemm_glu_wrapper_sm100
     original_bwd = cudnn.grouped_gemm_dglu_wrapper_sm100
     original_hadamard = getattr(cudnn, "grouped_gemm_glu_hadamard_wrapper_sm100", None)
+    original_hadamard_quant = getattr(cudnn, "grouped_gemm_glu_hadamard_quant_wrapper_sm100", None)
     calls = []
 
     def _weight_dtype(kwargs):
         b_tensor = kwargs.get("b_tensor")
         return b_tensor.dtype if b_tensor is not None else kwargs.get("b_dtype")
 
+    def _call_with_layout_check(function, *args, **kwargs):
+        if kwargs.get("glu_layout") == "gate_then_up":
+            # Launch geometry belongs to cuDNN frontend.
+            assert "mma_tiler_mn" not in kwargs
+            assert "cluster_shape_mn" not in kwargs
+            assert kwargs["a_tensor"].ndim == 2
+            b_tensor = kwargs.get("b_tensor")
+            if b_tensor is not None:
+                assert b_tensor.ndim == 3
+                assert b_tensor.shape[0] == kwargs["padded_offsets"].numel()
+            for name in ("sfa_tensor", "sfb_tensor"):
+                tensor = kwargs.get(name)
+                if tensor is not None:
+                    assert tensor.is_contiguous(), name
+            for name, rank in (("c_tensor", 2), ("prob_tensor", 1), ("dprob_tensor", 1)):
+                tensor = kwargs.get(name)
+                if tensor is not None:
+                    assert tensor.ndim == rank, name
+        return function(*args, **kwargs)
+
     @functools.wraps(original_fwd)
     def traced_fwd(*args, **kwargs):
         calls.append(
             {
                 "kind": "fwd",
+                "sf_fp8_dtype_override": kwargs.get("sf_fp8_dtype_override"),
                 "weight_mode": "dense" if kwargs.get("b_tensor") is not None else "discrete",
                 "a_dtype": kwargs["a_tensor"].dtype,
                 "b_dtype": _weight_dtype(kwargs),
@@ -222,17 +273,19 @@ def traced_cudnn_grouped_glu_wrappers(monkeypatch):
                 "c_dtype": kwargs["c_dtype"],
                 "d_dtype": kwargs["d_dtype"],
                 "act_func": kwargs["act_func"],
+                **({"glu_layout": kwargs["glu_layout"]} if "glu_layout" in kwargs else {}),
                 "situ_betas": (kwargs.get("situ_beta1"), kwargs.get("situ_beta2")),
                 "with_bias": kwargs.get("bias_tensor") is not None,
             }
         )
-        return original_fwd(*args, **kwargs)
+        return _call_with_layout_check(original_fwd, *args, **kwargs)
 
     @functools.wraps(original_bwd)
     def traced_bwd(*args, **kwargs):
         calls.append(
             {
                 "kind": "bwd",
+                "sf_fp8_dtype_override": kwargs.get("sf_fp8_dtype_override"),
                 "weight_mode": "dense" if kwargs.get("b_tensor") is not None else "discrete",
                 "a_dtype": kwargs["a_tensor"].dtype,
                 "b_dtype": _weight_dtype(kwargs),
@@ -247,11 +300,12 @@ def traced_cudnn_grouped_glu_wrappers(monkeypatch):
                 ),
                 "d_dtype": kwargs["d_dtype"],
                 "act_func": kwargs["act_func"],
+                **({"glu_layout": kwargs["glu_layout"]} if "glu_layout" in kwargs else {}),
                 "situ_betas": (kwargs.get("situ_beta1"), kwargs.get("situ_beta2")),
                 "generate_dbias": kwargs.get("generate_dbias", False),
             }
         )
-        return original_bwd(*args, **kwargs)
+        return _call_with_layout_check(original_bwd, *args, **kwargs)
 
     if original_hadamard is not None:
 
@@ -260,6 +314,7 @@ def traced_cudnn_grouped_glu_wrappers(monkeypatch):
             calls.append(
                 {
                     "kind": "fwd_hadamard",
+                    "sf_fp8_dtype_override": kwargs.get("sf_fp8_dtype_override"),
                     "weight_mode": "dense" if kwargs.get("b_tensor") is not None else "discrete",
                     "a_dtype": kwargs["a_tensor"].dtype,
                     "b_dtype": _weight_dtype(kwargs),
@@ -268,17 +323,36 @@ def traced_cudnn_grouped_glu_wrappers(monkeypatch):
                     "c_dtype": kwargs["c_dtype"],
                     "d_dtype": kwargs["d_dtype"],
                     "act_func": kwargs["act_func"],
+                    **({"glu_layout": kwargs["glu_layout"]} if "glu_layout" in kwargs else {}),
                     "situ_betas": (kwargs.get("situ_beta1"), kwargs.get("situ_beta2")),
                     "with_bias": kwargs.get("bias_tensor") is not None,
                 }
             )
-            return original_hadamard(*args, **kwargs)
+            return _call_with_layout_check(original_hadamard, *args, **kwargs)
+
+    if original_hadamard_quant is not None:
+
+        @functools.wraps(original_hadamard_quant)
+        def traced_hadamard_quant(*args, **kwargs):
+            calls.append(
+                {
+                    "kind": "fwd_hadamard_quant",
+                    "sf_fp8_dtype_override": kwargs.get("sf_fp8_dtype_override"),
+                    "act_func": kwargs["act_func"],
+                    **({"glu_layout": kwargs["glu_layout"]} if "glu_layout" in kwargs else {}),
+                }
+            )
+            return _call_with_layout_check(original_hadamard_quant, *args, **kwargs)
 
     _clear_grouped_glu_kernel_caches()
     monkeypatch.setattr(cudnn, "grouped_gemm_glu_wrapper_sm100", traced_fwd)
     monkeypatch.setattr(cudnn, "grouped_gemm_dglu_wrapper_sm100", traced_bwd)
     if original_hadamard is not None:
         monkeypatch.setattr(cudnn, "grouped_gemm_glu_hadamard_wrapper_sm100", traced_hadamard)
+    if original_hadamard_quant is not None:
+        monkeypatch.setattr(
+            cudnn, "grouped_gemm_glu_hadamard_quant_wrapper_sm100", traced_hadamard_quant
+        )
     try:
         yield calls
     finally:
@@ -382,6 +456,9 @@ def make_reference_and_test_tensors(
         test = quantizer(test)
     elif quantization == "mxfp8":
         test = MXFP8Quantizer(fp8_dtype=te.DType.kFloat8E4M3)(test)
+    elif quantization == "nvfp4_rht_e4m3_input_unit_scale":
+        role = quantizer_role or QuantizerRole(tensor_type="input")
+        test = make_recipe(quantization).qfactory(role)(test)
     elif quantization in (
         "nvfp4",
         "nvfp4_row_scaled",
@@ -488,6 +565,87 @@ class TestGroupedLinearOp:
             op.register_parameter(f"weight{group_idx}", None)
 
         assert grouped_weight.skip_backward_post_hook
+
+    @pytest.mark.parametrize("num_groups", [1, 8])
+    @pytest.mark.parametrize("accumulate_into_main_grad", [False, True])
+    @pytest.mark.parametrize("delay_wgrad_compute", [False, True])
+    def test_wgrad_storage_and_hooks(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        num_groups: int,
+        accumulate_into_main_grad: bool,
+        delay_wgrad_compute: bool,
+    ) -> None:
+        """Check independent wgrad storage, external main_grad views, and delayed hooks."""
+        from transformer_engine.pytorch.ops.basic import grouped_linear as gl
+
+        if not is_op_fuser_grouped_tensor_path_supported(None, torch.bfloat16):
+            pytest.skip("Native grouped GEMM is unavailable.")
+        op = te.ops.GroupedLinear(
+            num_groups,
+            128,
+            128,
+            bias=False,
+            device="cuda",
+            dtype=torch.bfloat16,
+            accumulate_into_main_grad=accumulate_into_main_grad,
+            delay_wgrad_compute=delay_wgrad_compute,
+        )
+        model = te.ops.Sequential(op)
+        flat = torch.full((num_groups, 128, 128), 0.25, device="cuda", dtype=torch.float32)
+        weights = [getattr(op, f"weight{i}") for i in range(num_groups)]
+        for i, weight in enumerate(weights):
+            with torch.no_grad():
+                weight.fill_(1)
+            if accumulate_into_main_grad:
+                # Use views of an external flat buffer to check that GEMM preserves aliases.
+                weight.main_grad = flat[i]
+                weight.overwrite_main_grad = False
+                weight.grad_added_to_main_grad = False
+        x = torch.full(
+            (num_groups * 128, 128), 0.125, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        splits = torch.full((num_groups,), 128, device="cuda", dtype=torch.int64)
+        seen = []
+        original = gl.general_grouped_gemm_for_grouped_tensor
+
+        def gemm(a, b, out, **kwargs):
+            if kwargs.get("layout") == "NT":
+                assert len(out) == num_groups
+                num_storages = len({g.untyped_storage().data_ptr() for g in out})
+                assert num_storages == (1 if accumulate_into_main_grad else num_groups)
+                assert len({g.data_ptr() for g in out}) == num_groups
+                if accumulate_into_main_grad:
+                    assert out[0].data_ptr() == flat.data_ptr()
+                else:
+                    assert all(g._base is None for g in out)
+                seen.append(out)
+            return original(a, b, out, **kwargs)
+
+        monkeypatch.setattr(gl, "general_grouped_gemm_for_grouped_tensor", gemm)
+        hook = Mock()
+        op.register_wgrad_accumulation_and_reduce_hooks(hook)
+        y = model(x, splits)
+        torch.testing.assert_close(y, torch.full_like(y, 16), rtol=0, atol=0)
+        y.backward(torch.full_like(y, 0.5))
+        if delay_wgrad_compute:
+            assert not seen
+            hook.assert_not_called()
+            op.backward_dw()
+            hook.assert_called_once()
+        assert len(seen) == 1
+        if accumulate_into_main_grad:
+            MegatronTrainingHelper.verify_main_grad_accumulation(
+                weights,
+                expected_main_grads=[torch.full_like(flat[i], 8.25) for i in range(num_groups)],
+            )
+            for i, weight in enumerate(weights):
+                assert weight.main_grad.data_ptr() == flat[i].data_ptr()
+        else:
+            for weight in weights:
+                torch.testing.assert_close(
+                    weight.grad, torch.full_like(weight.grad, 8), rtol=0, atol=0
+                )
 
     def test_single_grouped_bias_uses_registered_packed_storage(self) -> None:
         """The grouped bias compute view must alias the registered trainable parent."""
@@ -715,6 +873,72 @@ class TestGroupedLinearOp:
                     else:
                         assert b_test.grad is None
 
+    @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+    @pytest.mark.parametrize("bias", (False, True))
+    @pytest.mark.parametrize("input_requires_grad", (False, True))
+    def test_grouped_linear_row_scaled_nvfp4_split_quantize_path(
+        self,
+        monkeypatch,
+        *,
+        bias: bool,
+        input_requires_grad: bool,
+        group_size: int = 4,
+        in_features: int = 128,
+        out_features: int = 256,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device = "cuda",
+    ) -> None:
+        """Row-scaled NVFP4 split-quantize fallback matches the grouped-tensor path"""
+        recipe = make_recipe("nvfp4_row_scaled")
+        if not is_op_fuser_grouped_tensor_path_supported(recipe, dtype):
+            pytest.skip("Row-scaled NVFP4 requires the native grouped-tensor path as reference")
+
+        split_quantize_calls = []
+        split_quantize_forward = te.ops.GroupedLinear._fuser_forward_split_quantize
+
+        def track_split_quantize(op, *args, **kwargs):
+            split_quantize_calls.append(op)
+            return split_quantize_forward(op, *args, **kwargs)
+
+        monkeypatch.setattr(
+            te.ops.GroupedLinear, "_fuser_forward_split_quantize", track_split_quantize
+        )
+
+        split_sizes = torch.tensor([256, 0, 128, 384], dtype=torch.int64, device=device)
+        num_tokens = int(split_sizes.sum().item())
+        x = torch.randn((num_tokens, in_features), dtype=dtype, device=device)
+        dy = torch.randn((num_tokens, out_features), dtype=dtype, device=device)
+
+        ops, results = [], []
+        for split_alignment in (128, 64):
+            op = te.ops.GroupedLinear(
+                group_size,
+                in_features,
+                out_features,
+                bias=bias,
+                device=device,
+                dtype=dtype,
+                split_alignment=split_alignment,
+            )
+            if ops:
+                with torch.no_grad():
+                    for param, ref_param in zip(op.parameters(), ops[0].parameters()):
+                        param.copy_(ref_param)
+            x_test = x.clone().requires_grad_(input_requires_grad)
+            with te.autocast(enabled=True, recipe=recipe):
+                y = op(x_test, split_sizes)
+            y.backward(dy)
+            ops.append(op)
+            results.append([y, x_test.grad, *(param.grad for param in op.parameters())])
+
+        assert split_quantize_calls == [ops[1]]
+        tols = dict(rtol=0.05, atol=0.05)
+        for grouped_tensor_result, split_quantize_result in zip(*results):
+            if grouped_tensor_result is None:
+                assert split_quantize_result is None
+                continue
+            torch.testing.assert_close(split_quantize_result, grouped_tensor_result, **tols)
+
     @staticmethod
     def _make_rowwise_mxfp8_wire_input(
         x_hp: torch.Tensor,
@@ -904,7 +1128,7 @@ class TestGroupedLinearOp:
         [None]
         + (["fp8_current_scaling"] if fp8_available else [])
         + (["mxfp8"] if mxfp8_available else [])
-        + (["nvfp4_rht"] if nvfp4_available else []),
+        + (["nvfp4_rht", "nvfp4_row_scaled"] if nvfp4_available else []),
     )
     @pytest.mark.parametrize("quantized_weight", (False, True))
     @pytest.mark.parametrize("bias", (False, True))
@@ -937,16 +1161,17 @@ class TestGroupedLinearOp:
             pytest.skip("quantized_weight requires a quantization recipe")
         if quantization in nvfp4_variant_names and dtype != torch.bfloat16:
             pytest.skip("NVFP4 grouped GEMM only supports BF16 output")
-        if single_grouped_weight and quantization in nvfp4_variant_names:
-            # Currently, split_quantization is used which is not cuda graph safe.
-            # We should either support grouped weight quantization without rht or need to do
-            # inplace per tensor weight quantization to make this use-case cuda graphable if needed.
-            pytest.skip(
-                "NVFP4 grouped GEMM with single_grouped_weight is not supported yet; "
-                "only discrete weights (single_grouped_weight=False) are supported."
-            )
-
         recipe = make_recipe(quantization)
+        if (
+            single_grouped_weight
+            and recipe is not None
+            and recipe.nvfp4()
+            and not recipe.row_scaled_weight
+        ):
+            pytest.skip(
+                "Graph-safe grouped NVFP4 quantization of tensor-scaled weights is not "
+                "implemented; single_grouped_weight needs it."
+            )
         if not is_op_fuser_grouped_tensor_path_supported(
             recipe,
             dtype,
@@ -989,6 +1214,15 @@ class TestGroupedLinearOp:
                 single_grouped_bias=single_grouped_bias,
             )
         reference_op.load_state_dict(op.state_dict())
+        if quantized_weight and single_grouped_weight:
+            # Copying into a quantized GroupedTensor requantizes from the dequantized
+            # row-wise values, which is not exact for 1D column-wise quantization.
+            with torch.no_grad():
+                for dst, src in zip(
+                    reference_op.weight.get_data_tensors(), op.weight.get_data_tensors()
+                ):
+                    if dst is not None:
+                        dst.copy_(src)
 
         def _weight_params(module: torch.nn.Module) -> list[torch.nn.Parameter]:
             if single_grouped_weight:
@@ -1111,6 +1345,243 @@ class TestGroupedLinearOp:
 class TestGroupedMLPFusedOp:
     """Tests for grouped MLP fused op"""
 
+    @pytest.mark.parametrize("capability", (False, True))
+    @pytest.mark.parametrize("interleave_size", (None, 32, 64))
+    def test_uninterleaved_glu_fusion_selection(self, monkeypatch, capability, interleave_size):
+        """Recipe matching respects backend support without inspecting custom quantizers."""
+        from transformer_engine.common.recipe import (
+            CustomRecipe,
+            Format,
+            MXFP8BlockScaling,
+            NVFP4BlockScaling,
+        )
+
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLU
+        monkeypatch.setattr(fused_cls, "is_supported", classmethod(lambda cls: True))
+        monkeypatch.setattr(grouped_mlp_module, "get_device_compute_capability", lambda: (10, 7))
+        supports = Mock(return_value=capability)
+        monkeypatch.setattr(grouped_mlp_module, "_cudnn_frontend_supports_gate_then_up", supports)
+        fc1 = te.ops.GroupedLinear(1, 128, 256, device="cuda", split_alignment=256)
+        fc2 = te.ops.GroupedLinear(1, 128, 128, device="cuda", split_alignment=256)
+        activation = te.ops.ScaledSwiGLU(glu_interleave_size=interleave_size)
+        ops = [fc1, activation, fc2]
+        for recipe, precision, sf_override in (
+            (MXFP8BlockScaling(), "mxfp8", None),
+            (NVFP4BlockScaling(), "nvfp4", None),
+            (NVFP4BlockScaling(fp8_format=Format.UE5M3), "nvfp4", "e5m3"),
+        ):
+            supports.reset_mock()
+            fused = grouped_mlp_module.fuse_glu_ops(ops, recipe=recipe)
+            expected = interleave_size == 32 or (interleave_size is None and capability)
+            assert (len(fused) == 1 and isinstance(fused[0], fused_cls)) == expected
+            if not expected:
+                assert fused == ops
+            if interleave_size is None:
+                if precision == "mxfp8":
+                    supports.assert_any_call(precision)
+                else:
+                    supports.assert_any_call(precision, sf_override)
+            else:
+                supports.assert_not_called()
+
+        # Matching an opted-in custom recipe must not inspect its quantizers.
+        factory = Mock(side_effect=AssertionError("Fusion matching must not call the quantizer"))
+        custom = CustomRecipe(qfactory=factory)
+        assert grouped_mlp_module.fuse_glu_ops(ops, recipe=custom) == ops
+        custom.enable_cutedsl_fused_grouped_mlp = True
+        supports.reset_mock()
+        fused = grouped_mlp_module.fuse_glu_ops(ops, recipe=custom)
+        expected = interleave_size == 32 or (interleave_size is None and capability)
+        if expected:
+            assert len(fused) == 1 and isinstance(fused[0], fused_cls)
+            assert all(actual is original for actual, original in zip(fused[0].basic_ops, ops))
+        else:
+            assert fused == ops
+        factory.assert_not_called()
+        if interleave_size is None:
+            supports.assert_any_call("mxfp8")
+        else:
+            supports.assert_not_called()
+        if interleave_size is None:
+            fc1.out_features = 128
+            fc2.in_features = 64
+            assert grouped_mlp_module.fuse_glu_ops(ops, recipe=custom) == ops
+
+    @pytest.mark.parametrize(
+        "quantization,quantized_weights,single_grouped_weight",
+        (
+            (None, False, False),
+            (None, False, True),
+            ("mxfp8", False, False),
+            ("mxfp8", False, True),
+            ("mxfp8", True, False),
+            ("mxfp8", True, True),
+            ("nvfp4_rht", False, False),
+            ("nvfp4_rht", True, False),
+            ("nvfp4_rht_ue5m3", False, False),
+            ("nvfp4_rht_ue5m3", True, False),
+        ),
+    )
+    def test_uninterleaved_swiglu(
+        self,
+        single_grouped_weight,
+        quantized_weights,
+        quantization,
+        traced_cudnn_grouped_glu_wrappers,
+    ):
+        """Uninterleaved SwiGLU uses fused forward and backward kernels."""
+        precision = (
+            "bf16"
+            if quantization is None
+            else "nvfp4" if quantization.startswith("nvfp4") else quantization
+        )
+        sf_override = "e5m3" if quantization == "nvfp4_rht_ue5m3" else None
+        maybe_skip_quantization(quantization)
+        fused_cls = (
+            grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+            if quantization is None
+            else grouped_mlp_module.GroupedMLP_CuTeGEMMGLU
+        )
+        if not fused_cls.is_supported():
+            pytest.skip("The requested fused grouped GLU precision is unavailable")
+        if not (grouped_mlp_module._cudnn_frontend_supports_gate_then_up(precision, sf_override)):
+            pytest.skip("Uninterleaved fused GLU requires device-specific cuDNN GLU layout support")
+        self.test_grouped_mlp(
+            enable_fusion=True,
+            bias=precision != "nvfp4",
+            hidden_size=128,
+            group_size=4,
+            quantization=quantization,
+            single_grouped_weight=single_grouped_weight,
+            activation="scaled_swiglu",
+            strict_fusion=True,
+            glu_interleave_size=None,
+            quantized_weights=quantized_weights,
+        )
+        calls = traced_cudnn_grouped_glu_wrappers
+        assert any(call["kind"].startswith("fwd") for call in calls)
+        assert any(call["kind"] == "bwd" for call in calls)
+        if sf_override is not None:
+            assert all(call["sf_fp8_dtype_override"] == sf_override for call in calls)
+        assert all(call["glu_layout"] == "gate_then_up" for call in calls)
+
+    @pytest.mark.parametrize(
+        "quantization,second_level_scale",
+        (
+            ("nvfp4_rht", True),
+            ("nvfp4_rht_e4m3_input_unit_scale", False),
+            ("nvfp4_rht_ue5m3", False),
+        ),
+    )
+    def test_uninterleaved_swiglu_rht(
+        self, quantization, second_level_scale, traced_cudnn_grouped_glu_wrappers
+    ):
+        """Check the actual RHT fusion selected without changing recipe scaling."""
+        import cudnn
+
+        maybe_skip_quantization(quantization)
+        if not GroupedMLP_CuTeGEMMGLU.is_supported():
+            pytest.skip("Fused grouped GLU is unavailable")
+        ue5m3 = quantization == "nvfp4_rht_ue5m3"
+        sf_override = "e5m3" if ue5m3 else None
+        if not grouped_mlp_module._cudnn_frontend_supports_gate_then_up("nvfp4", sf_override):
+            pytest.skip("Uninterleaved NVFP4 GLU is unavailable for this scale format")
+        expected_kind = "fwd_hadamard" if second_level_scale else "fwd_hadamard_quant"
+        wrapper = getattr(
+            cudnn,
+            {
+                "fwd_hadamard": "grouped_gemm_glu_hadamard_wrapper_sm100",
+                "fwd_hadamard_quant": "grouped_gemm_glu_hadamard_quant_wrapper_sm100",
+            }[expected_kind],
+            None,
+        )
+        if not grouped_mlp_module._cudnn_kernel_supports_gate_then_up(
+            wrapper, "nvfp4", sf_override
+        ):
+            pytest.skip("The requested RHT fusion is unavailable")
+        if expected_kind == "fwd_hadamard_quant" and not (
+            grouped_mlp_module._cudnn_frontend_version_at_least("1.33.0")
+        ):
+            pytest.skip("RHT+quant requires FE >= 1.33.0 for correct column-scale packing")
+        self.test_grouped_mlp(
+            enable_fusion=True,
+            bias=False,
+            hidden_size=128,
+            group_size=4,
+            quantization=quantization,
+            single_grouped_weight=False,
+            activation="scaled_swiglu",
+            strict_fusion=True,
+            glu_interleave_size=None,
+        )
+        calls = traced_cudnn_grouped_glu_wrappers
+        forwards = [call for call in calls if call["kind"].startswith("fwd")]
+        assert forwards and all(call["kind"] == expected_kind for call in forwards)
+        assert any(call["kind"] == "bwd" for call in calls)
+        assert all(call["glu_layout"] == "gate_then_up" for call in calls)
+        if ue5m3:
+            assert all(call["sf_fp8_dtype_override"] == "e5m3" for call in calls)
+
+    @pytest.mark.parametrize("glu_interleave_size", (None, 32))
+    def test_unit_scale_nvfp4_training(
+        self, glu_interleave_size, traced_cudnn_grouped_glu_wrappers
+    ):
+        """Shared-expert unit scaling preserves NVFP4 forward/backward on both GLU layouts."""
+        if not grouped_mlp_module._cudnn_frontend_supports_gate_then_up("nvfp4"):
+            pytest.skip("Uninterleaved NVFP4 GLU is unavailable")
+        torch.manual_seed(789)
+        recipe = make_recipe("nvfp4_rht")
+        module, _, _ = _make_dist_grouped_mlp(
+            1, 256, 256, glu_interleave_size, torch.bfloat16, "cuda"
+        )
+        reference, _, _ = _make_dist_grouped_mlp(
+            1, 256, 256, glu_interleave_size, torch.bfloat16, "cuda"
+        )
+        reference.load_state_dict(module.state_dict())
+        module[1]._grouped_mlp_unit_activation_scale = True
+        splits = torch.tensor([512], device="cuda", dtype=torch.int32)
+        x0 = torch.randn(512, 256, device="cuda", dtype=torch.bfloat16)
+        dy = torch.randn_like(x0)
+        results = []
+        for mod, num_scales in ((module, 1), (reference, 512)):
+            x = x0.clone().requires_grad_()
+            scales = torch.ones(num_scales, device="cuda", dtype=torch.bfloat16)
+            with te.autocast(enabled=True, recipe=recipe):
+                y = mod(x, splits, scales, splits)
+            y.backward(dy)
+            _assert_fused(mod)
+            results.append((y, x.grad))
+        for actual, expected in zip(*results):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        for param, ref_param in zip(module.parameters(), reference.parameters()):
+            torch.testing.assert_close(param.grad, ref_param.grad, rtol=0, atol=0)
+        calls = traced_cudnn_grouped_glu_wrappers
+        expected_forward = "fwd_hadamard"
+        assert any(call["kind"] == expected_forward for call in calls)
+        assert any(call["kind"] == "bwd" for call in calls)
+
+    @pytest.mark.parametrize("activation_type", (te.ops.ScaledClampedQGeGLU, te.ops.ScaledSiTUGLU))
+    def test_uninterleaved_glu_declines_other_activations(self, monkeypatch, activation_type):
+        """A SwiGLU layout capability does not silently enable GeGLU or SiTU-GLU."""
+        from transformer_engine.common.recipe import MXFP8BlockScaling
+
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLU
+        monkeypatch.setattr(fused_cls, "is_supported", classmethod(lambda cls: True))
+        monkeypatch.setattr(
+            grouped_mlp_module, "_cudnn_frontend_supports_gate_then_up", lambda *_: True
+        )
+        fc1 = te.ops.GroupedLinear(1, 128, 256, device="cuda", split_alignment=256)
+        fc2 = te.ops.GroupedLinear(1, 128, 128, device="cuda", split_alignment=256)
+        activation = activation_type(glu_interleave_size=None)
+        ops = [fc1, activation, fc2]
+        result = grouped_mlp_module.fuse_grouped_mlp_ops(
+            ops,
+            recipe=MXFP8BlockScaling(),
+            fused_op_cls=fused_cls,
+            activation_op_types=(activation_type,),
+        )
+        assert result == ops
+
     def test_fusion_requires_supported_grad_output_format(self, monkeypatch) -> None:
         """Fuse E4M3 MXFP8 and NVFP4, but decline MXFP8 with an E5M2 backward."""
         from transformer_engine.common.recipe import Format, MXFP8BlockScaling, NVFP4BlockScaling
@@ -1188,6 +1659,8 @@ class TestGroupedMLPFusedOp:
         activation: str,
         situ_betas: tuple[float, float] = (4.0, 25.0),
         strict_fusion: Optional[bool] = None,
+        glu_interleave_size: Optional[int] = 32,
+        quantized_weights: bool = True,
     ) -> None:
         """GroupedLinear + scaled activation + GroupedLinear"""
 
@@ -1211,16 +1684,30 @@ class TestGroupedMLPFusedOp:
             "scaled_clamped_qgeglu",
             "scaled_clamped_qgeglu_custom",
         )
-        glu_interleave_size = 32 if activation_is_glu else None
+        if not activation_is_glu:
+            glu_interleave_size = None
 
         single_grouped_bias = bias and single_grouped_weight
 
         # Skip invalid configurations
-        maybe_skip_quantization(quantization, dims=in_shape, device=device, dtype=dtype)
+        maybe_skip_quantization(
+            quantization,
+            dims=in_shape,
+            device=device,
+            dtype=dtype,
+        )
         if dtype == torch.bfloat16 and not is_bf16_available():
             pytest.skip("BF16 requires SM 8.0+")
-        if single_grouped_weight and quantization != "mxfp8":
-            pytest.skip("single_grouped_weight is only supported for MXFP8 quantization")
+        # Unquantized packed weights run through the BF16 fused grouped MLP.
+        if single_grouped_weight and quantization not in ("mxfp8", None):
+            pytest.skip("single_grouped_weight is only supported for MXFP8 or BF16")
+        if (
+            single_grouped_weight
+            and quantization is None
+            and not is_op_fuser_grouped_tensor_path_supported(None, dtype)
+        ):
+            # Single grouped parameters have no split-quantize fallback.
+            pytest.skip("Single grouped parameters require the native grouped-tensor path")
         if single_grouped_bias and not bias:
             pytest.skip("single_grouped_bias requires bias=True")
         if with_quantization and dtype not in (torch.bfloat16, torch.float16):
@@ -1237,8 +1724,12 @@ class TestGroupedMLPFusedOp:
             and bias
         ):
             pytest.skip("NVFP4 SReLU grouped MLP coverage is limited to no-bias")
-        if quantization in ("nvfp4_rht", "nvfp4_rht_ue5m3"):
-            if activation == "scaled_swiglu" and (bias or glu_interleave_size != 32):
+        if quantization in (
+            "nvfp4_rht",
+            "nvfp4_rht_e4m3_input_unit_scale",
+            "nvfp4_rht_ue5m3",
+        ):
+            if activation == "scaled_swiglu" and (bias or glu_interleave_size not in (None, 32)):
                 pytest.skip("NVFP4 RHT SwiGLU grouped MLP coverage is limited to no-bias")
         if quantization in ("nvfp4_ue5m3", "nvfp4_rht_ue5m3") and activation in (
             "scaled_srelu",
@@ -1281,6 +1772,7 @@ class TestGroupedMLPFusedOp:
             test_dtype=dtype,
             test_device=device,
             requires_grad=False,
+            quantizer_role=QuantizerRole(tensor_type="grad_output"),
         )
         probs_ref, probs_test = make_reference_and_test_tensors(
             (in_shape[0],),
@@ -1406,7 +1898,9 @@ class TestGroupedMLPFusedOp:
             )
 
         def _make_module():
-            with te.quantized_model_init(enabled=with_quantization, recipe=recipe):
+            with te.quantized_model_init(
+                enabled=with_quantization and quantized_weights, recipe=recipe
+            ):
                 fc1_op = te.ops.GroupedLinear(
                     group_size,
                     hidden_size,
@@ -1487,6 +1981,7 @@ class TestGroupedMLPFusedOp:
                 grouped_mlp_callbacks = {
                     grouped_mlp_module.fuse_glu_ops,
                     grouped_mlp_module.fuse_unary_activation_ops,
+                    grouped_mlp_module.fuse_bf16_ops,
                 }
                 fusion_patch.setattr(
                     OperationFuser,
@@ -1506,34 +2001,19 @@ class TestGroupedMLPFusedOp:
                 fc2.backward_dw()
 
         # Check for expected fusions
-        if activation == "scaled_swiglu":
+        if activation in (
+            "scaled_swiglu",
+            "scaled_clamped_qgeglu",
+            "scaled_clamped_qgeglu_custom",
+            "scaled_srelu",
+            "scaled_tanh_srelu",
+        ):
             cudnn_frontend_supports_grouped_mlp = _cudnn_frontend_version_supported() and (
                 device_is_blackwell or device_is_rubin
             )
-        elif activation in ("scaled_clamped_qgeglu", "scaled_clamped_qgeglu_custom"):
-            cudnn_frontend_supports_grouped_mlp = _cudnn_frontend_version_supported()
-            if device_is_blackwell:
-                pass
-            elif device_is_rubin:
-                if not _cudnn_frontend_version_at_least("1.30.0"):
-                    cudnn_frontend_supports_grouped_mlp = False
-            else:
-                cudnn_frontend_supports_grouped_mlp = False
         elif activation == "scaled_situglu":
             cudnn_frontend_supports_grouped_mlp = (
-                grouped_mlp_module._cudnn_frontend_supports_grouped_gemm_situglu()
-                and device_is_blackwell
-            )
-        elif activation == "scaled_srelu":
-            cudnn_frontend_supports_grouped_mlp = (
-                _cudnn_frontend_supports_grouped_gemm_srelu()
-                and (device_is_blackwell or device_is_rubin)
-            )
-        elif activation == "scaled_tanh_srelu":
-            cudnn_frontend_supports_grouped_mlp = (
-                _cudnn_frontend_supports_grouped_gemm_srelu()
-                and grouped_mlp_module._cudnn_frontend_supports_grouped_gemm_srelu_tanh()
-                and (device_is_blackwell or device_is_rubin)
+                _cudnn_frontend_version_supported() and device_is_blackwell
             )
         else:
             raise ValueError(f"Unexpected grouped MLP activation ({activation})")
@@ -1544,15 +2024,52 @@ class TestGroupedMLPFusedOp:
                 and dtype in (torch.bfloat16, torch.float16)
                 and (
                     (not activation_is_glu and glu_interleave_size is None)
-                    or (activation_is_glu and glu_interleave_size == 32)
+                    or (
+                        activation_is_glu
+                        and (
+                            glu_interleave_size == 32
+                            or (
+                                glu_interleave_size is None
+                                and fc2.in_features % 128 == 0
+                                and activation == "scaled_swiglu"
+                                and grouped_mlp_module._cudnn_frontend_supports_gate_then_up(
+                                    "mxfp8"
+                                )
+                            )
+                        )
+                    )
                 )
             )
             or (
-                quantization in ("nvfp4_rht", "nvfp4_rht_ue5m3")
+                quantization
+                in (
+                    "nvfp4_rht",
+                    "nvfp4_rht_e4m3_input_unit_scale",
+                    "nvfp4_rht_ue5m3",
+                )
                 and dtype == torch.bfloat16
                 and (
                     (not activation_is_glu and glu_interleave_size is None)
-                    or (activation_is_glu and glu_interleave_size == 32)
+                    or (
+                        activation_is_glu
+                        and (
+                            glu_interleave_size == 32
+                            or (
+                                glu_interleave_size is None
+                                and fc2.in_features % 128 == 0
+                                and activation == "scaled_swiglu"
+                                and quantization
+                                in (
+                                    "nvfp4_rht",
+                                    "nvfp4_rht_e4m3_input_unit_scale",
+                                    "nvfp4_rht_ue5m3",
+                                )
+                                and grouped_mlp_module._cudnn_frontend_supports_gate_then_up(
+                                    "nvfp4", "e5m3" if quantization == "nvfp4_rht_ue5m3" else None
+                                )
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -1578,6 +2095,23 @@ class TestGroupedMLPFusedOp:
                     fused_cls,
                 )
                 assert backward_ops[0][0] is forward_ops[0][0]
+        # Unquantized BF16 must fuse on supported devices (including FC1 bias and FC2
+        # scale_bias), so these cases cannot pass on the unfused path. Custom GeGLU
+        # constants have no BF16 kernel and decline.
+        bf16_fused_cls = te.ops.fused.GroupedMLP_CuTeGEMMGLUBf16
+        if (
+            enable_fusion
+            and quantization is None
+            and split_alignment % 256 == 0
+            and dtype == torch.bfloat16
+            and activation in ("scaled_swiglu", "scaled_clamped_qgeglu")
+            and bf16_fused_cls.is_supported()
+        ):
+            forward_ops = module._module_groups[0]._forward_ops
+            backward_ops = module._module_groups[0]._backward_ops
+            assert len(forward_ops) == 1
+            assert isinstance(forward_ops[0][0], bf16_fused_cls)
+            assert backward_ops[0][0] is forward_ops[0][0]
         if strict_fusion is False:
             forward_ops = module._module_groups[0]._forward_ops
             backward_ops = module._module_groups[0]._backward_ops
@@ -1648,12 +2182,59 @@ class TestGroupedMLPFusedOp:
             assert_close(fc1.weight.grad, fc1_w_ref_grad, **tols)
             assert_close(fc2.weight.grad, fc2_w_ref_grad, **tols)
 
+        # Check relative RMS as well as elementwise error for every activation.
+        tolerance = quantization_tols(quantization)["rtol"] if with_quantization else 0.02
+        assert_close_rms(y_test.detach().cpu(), y_ref.detach().cpu(), rtol=tolerance)
+        assert_close_rms(x_test.grad.cpu(), x_ref.grad.cpu(), rtol=tolerance)
+        assert_close_rms(probs_test.grad.cpu(), probs_ref.grad.cpu(), rtol=tolerance)
+        for fc, weights_ref, biases_ref in (
+            (fc1, fc1_ws_ref, fc1_bs_ref),
+            (fc2, fc2_ws_ref, fc2_bs_ref),
+        ):
+            for idx in range(group_size):
+                param = fc.weight if single_grouped_weight else getattr(fc, f"weight{idx}")
+                grad = param.main_grad if accumulate_into_main_grad else param.grad
+                if single_grouped_weight:
+                    grad = grad[idx]
+                if accumulate_into_main_grad:
+                    grad = grad - main_grad_sentinel
+                assert_close_rms(grad.cpu(), weights_ref[idx].grad.cpu(), rtol=tolerance)
+                if bias:
+                    grad = (
+                        fc.bias.grad[idx] if single_grouped_bias else getattr(fc, f"bias{idx}").grad
+                    )
+                    assert_close_rms(grad.cpu(), biases_ref[idx].grad.cpu(), rtol=tolerance)
+
+    @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+    @pytest.mark.parametrize("bias", (False, True))
+    @pytest.mark.parametrize(
+        "activation", ("scaled_swiglu", "scaled_clamped_qgeglu", "scaled_srelu")
+    )
+    @pytest.mark.parametrize("accumulate_into_main_grad", (False, True))
+    def test_grouped_mlp_row_scaled_nvfp4(
+        self,
+        *,
+        bias: bool,
+        activation: str,
+        accumulate_into_main_grad: bool,
+    ) -> None:
+        """GroupedLinear + scaled activation + GroupedLinear with row-scaled NVFP4"""
+        self.test_grouped_mlp(
+            enable_fusion=True,
+            bias=bias,
+            hidden_size=256,
+            quantization="nvfp4_row_scaled",
+            single_grouped_weight=False,
+            activation=activation,
+            accumulate_into_main_grad=accumulate_into_main_grad,
+        )
+
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
     @pytest.mark.parametrize("situ_betas", ((4.0, 25.0), (2.0, 8.0)))
     def test_grouped_mlp_situglu_mxfp8_fallback(
         self, monkeypatch, situ_betas: tuple[float, float]
     ) -> None:
-        """A cuDNN frontend without SiTU support executes the native activation."""
+        """A cuDNN frontend below the minimum version executes the native activation."""
         native_calls = []
         original_native_fwd = tex.scaled_situglu
         original_native_bwd = tex.scaled_dsituglu
@@ -1670,7 +2251,7 @@ class TestGroupedMLPFusedOp:
         monkeypatch.setattr(tex, "scaled_dsituglu", traced_native_bwd)
         monkeypatch.setattr(
             grouped_mlp_module,
-            "_cudnn_frontend_supports_grouped_gemm_situglu",
+            "_cudnn_frontend_version_supported",
             lambda: False,
         )
         # The unfused GroupedLinear bias-gradient path uses an atomic Triton
@@ -1717,8 +2298,8 @@ class TestGroupedMLPFusedOp:
         dact_func: str,
     ) -> None:
         """Real cuDNN MXFP8 GLU wrappers execute with TE's generated argument dtypes."""
-        if not _cudnn_frontend_supports_grouped_gemm_situglu():
-            pytest.skip("Installed cuDNN frontend lacks grouped SiTU-GLU")
+        if not _cudnn_frontend_version_supported():
+            pytest.skip("Requires cuDNN frontend >= 1.31.0")
         if not device_is_blackwell:
             pytest.skip("cuDNN frontend only supports SiTU-GLU on Blackwell")
         fused_cls = te.ops.fused.GroupedMLP_CuTeGEMMGLU
@@ -1745,6 +2326,7 @@ class TestGroupedMLPFusedOp:
         expected_calls = [
             {
                 "kind": "fwd",
+                "sf_fp8_dtype_override": None,
                 "weight_mode": expected_mode,
                 "a_dtype": torch.float8_e4m3fn,
                 "b_dtype": torch.float8_e4m3fn,
@@ -1758,6 +2340,7 @@ class TestGroupedMLPFusedOp:
             },
             {
                 "kind": "bwd",
+                "sf_fp8_dtype_override": None,
                 "weight_mode": expected_mode,
                 "a_dtype": torch.float8_e4m3fn,
                 "b_dtype": torch.float8_e4m3fn,
@@ -1783,8 +2366,8 @@ class TestGroupedMLPFusedOp:
         situ_betas: tuple[float, float],
     ) -> None:
         """NVFP4 SiTU uses cuDNN's fused GLU-Hadamard forward when available."""
-        if not _cudnn_frontend_supports_grouped_gemm_situglu():
-            pytest.skip("Installed cuDNN frontend lacks grouped SiTU-GLU")
+        if not _cudnn_frontend_version_supported():
+            pytest.skip("Requires cuDNN frontend >= 1.31.0")
         if not device_is_blackwell:
             pytest.skip("cuDNN frontend only supports SiTU-GLU on Blackwell")
         assert te.ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported()
@@ -1805,9 +2388,15 @@ class TestGroupedMLPFusedOp:
         )
         torch.cuda.synchronize()
 
+        # The recipe randomizes the Hadamard transform, so the fused GLU-Hadamard kernel
+        # is only used when the cuDNN frontend applies the sign mask.
+        uses_hadamard_kernel = (
+            grouped_mlp_module._cudnn_frontend_supports_grouped_gemm_hadamard_sign_mask()
+        )
         assert traced_cudnn_grouped_glu_wrappers == [
             {
-                "kind": "fwd_hadamard",
+                "kind": "fwd_hadamard" if uses_hadamard_kernel else "fwd",
+                "sf_fp8_dtype_override": None,
                 "weight_mode": "discrete",
                 "a_dtype": torch.float4_e2m1fn_x2,
                 "b_dtype": torch.float4_e2m1fn_x2,
@@ -1821,6 +2410,7 @@ class TestGroupedMLPFusedOp:
             },
             {
                 "kind": "bwd",
+                "sf_fp8_dtype_override": None,
                 "weight_mode": "discrete",
                 "a_dtype": torch.float4_e2m1fn_x2,
                 "b_dtype": torch.float4_e2m1fn_x2,
@@ -1835,6 +2425,153 @@ class TestGroupedMLPFusedOp:
                 "generate_dbias": True,
             },
         ]
+
+    @pytest.mark.parametrize("activation", ("scaled_swiglu", "scaled_srelu", "scaled_tanh_srelu"))
+    @pytest.mark.parametrize("disable_cudnn", (None, "1"), ids=("cutedsl", "cublas"))
+    @pytest.mark.parametrize("group_size", (4, 1), ids=("grouped", "single_group"))
+    @pytest.mark.parametrize(
+        "quantization,single_grouped_weight",
+        (("nvfp4_rht", False), ("mxfp8", False), ("mxfp8", True)),
+        ids=("nvfp4", "mxfp8", "mxfp8_single_grouped_weight"),
+    )
+    def test_grouped_mlp_unfused_gemm_backend(
+        self,
+        monkeypatch,
+        activation: str,
+        disable_cudnn: Optional[str],
+        group_size: int,
+        quantization: str,
+        single_grouped_weight: bool,
+    ) -> None:
+        """FC2 fprop, FC1 dgrad and wgrad run on CuTe DSL unless the cuDNN unfused GEMMs are disabled.
+
+        The NVFP4 FC2 fprop and FC1 dgrad also need a cuDNN frontend with canonical
+        layouts, and fall back to cuBLAS without one.
+
+        A single group on the dense single-group path (every activation but the SReLU ones)
+        keeps its dense GEMMs and calls no grouped GEMM at all, whatever the setting.
+        """
+        fused_cls = (
+            te.ops.fused.GroupedMLP_CuTeGEMMGLU
+            if activation == "scaled_swiglu"
+            else te.ops.fused.GroupedMLP_CuTeGEMMUnary
+        )
+        if not fused_cls.is_supported():
+            pytest.skip("Fused grouped MLP is not supported on this system")
+        import cudnn
+
+        gemm_calls = []
+
+        def _traced(fn, label):
+            @functools.wraps(fn)
+            def traced(*args, **kwargs):
+                gemm_calls.append(kwargs["layout"] if label is None else label)
+                return fn(*args, **kwargs)
+
+            return traced
+
+        monkeypatch.setattr(
+            cudnn,
+            "grouped_gemm_quant_wrapper_sm100",
+            _traced(cudnn.grouped_gemm_quant_wrapper_sm100, "cutedsl"),
+        )
+        monkeypatch.setattr(
+            cudnn,
+            "grouped_gemm_wgrad_wrapper_sm100",
+            _traced(cudnn.grouped_gemm_wgrad_wrapper_sm100, "cutedsl_wgrad"),
+        )
+        # cuBLAS calls are recorded by their GEMM layout
+        monkeypatch.setattr(
+            grouped_mlp_module,
+            "general_grouped_gemm_for_grouped_tensor",
+            _traced(grouped_mlp_module.general_grouped_gemm_for_grouped_tensor, None),
+        )
+        if disable_cudnn is None:
+            monkeypatch.delenv("NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP", raising=False)
+        else:
+            monkeypatch.setenv("NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP", disable_cudnn)
+
+        def _clear_caches():
+            fused_cls.grouped_gemm_quant_kernel.cache_clear()
+            fused_cls.grouped_gemm_wgrad_kernel.cache_clear()
+            grouped_mlp_module._cudnn_unfused_gemm_disabled.cache_clear()
+
+        _clear_caches()
+        try:
+            self.test_grouped_mlp(
+                enable_fusion=True,
+                group_size=group_size,
+                # The NVFP4 coverage of test_grouped_mlp is limited to no-bias.
+                bias=quantization == "mxfp8",
+                hidden_size=256,
+                quantization=quantization,
+                single_grouped_weight=single_grouped_weight,
+                activation=activation,
+                strict_fusion=True,
+            )
+            torch.cuda.synchronize()
+        finally:
+            _clear_caches()
+
+        # FC2 fprop, FC2 wgrad, FC1 dgrad, FC1 wgrad
+        cutedsl_fprop_dgrad = quantization == "mxfp8" or getattr(
+            cudnn.grouped_gemm_quant_wrapper_sm100, "supports_canonical_layouts", False
+        )
+        expected_calls = {
+            None: (
+                ["cutedsl", "cutedsl_wgrad", "cutedsl", "cutedsl_wgrad"]
+                if cutedsl_fprop_dgrad
+                else ["TN", "cutedsl_wgrad", "NN", "cutedsl_wgrad"]
+            ),
+            "1": ["TN", "NT", "NN", "NT"],
+        }
+        dense_single_group = group_size == 1 and activation == "scaled_swiglu"
+        assert gemm_calls == ([] if dense_single_group else expected_calls[disable_cudnn])
+
+    @pytest.mark.parametrize(
+        "env,expected,warns",
+        (
+            ({}, False, False),
+            ({"NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP": "1"}, True, False),
+            ({"NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP": "0"}, False, False),
+            # Deprecated alias: honored only while the new variable is unset
+            ({"NVTE_DISABLE_CUTEDSL_WGRAD_FUSED_GROUPED_MLP": "1"}, True, True),
+            ({"NVTE_DISABLE_CUTEDSL_WGRAD_FUSED_GROUPED_MLP": "0"}, False, True),
+            (
+                {
+                    "NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP": "0",
+                    "NVTE_DISABLE_CUTEDSL_WGRAD_FUSED_GROUPED_MLP": "1",
+                },
+                False,
+                False,
+            ),
+        ),
+        ids=("unset", "disabled", "enabled", "alias_disabled", "alias_enabled", "new_wins"),
+    )
+    def test_cudnn_unfused_gemm_disabled_env_var(
+        self,
+        monkeypatch,
+        recwarn,
+        env: dict[str, str],
+        expected: bool,
+        warns: bool,
+    ) -> None:
+        """The cuDNN unfused GEMM switch, including its deprecated wgrad-only alias."""
+        for name in (
+            "NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP",
+            "NVTE_DISABLE_CUTEDSL_WGRAD_FUSED_GROUPED_MLP",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+
+        grouped_mlp_module._cudnn_unfused_gemm_disabled.cache_clear()
+        try:
+            assert grouped_mlp_module._cudnn_unfused_gemm_disabled() is expected
+        finally:
+            grouped_mlp_module._cudnn_unfused_gemm_disabled.cache_clear()
+        deprecations = [w for w in recwarn if issubclass(w.category, DeprecationWarning)]
+        assert bool(deprecations) is warns
 
     @pytest.mark.parametrize("weight_requires_grad", (False, True))
     def test_grouped_mlp_prequantized_mxfp8_input(
@@ -2105,14 +2842,6 @@ class TestGroupedMLPFusedOp:
         runtime_offsets_supported: bool,
     ) -> None:
         """Single-group GroupedLinear + ScaledSwiGLU + GroupedLinear."""
-        if (
-            enable_fusion
-            and runtime_offsets_supported
-            and not grouped_mlp_module._cudnn_frontend_supports_single_group_runtime_offsets(
-                te.ops.ScaledSwiGLU
-            )
-        ):
-            pytest.skip("Requires cuDNN frontend >= 1.27.0")
         monkeypatch.setattr(
             grouped_mlp_module,
             "_cudnn_frontend_supports_single_group_runtime_offsets",
@@ -2374,14 +3103,6 @@ class TestGroupedMLPFusedOp:
 
         if not te.ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported():
             pytest.skip("MXFP8 fused grouped MLP is not supported on this system")
-        if activation == "scaled_clamped_qgeglu":
-            if device_is_blackwell:
-                pass
-            elif device_is_rubin:
-                if not _cudnn_frontend_version_at_least("1.30.0"):
-                    pytest.skip("Rubin kernel requires cuDNN Frontend 1.30.0+ for QGEGLU support")
-            else:
-                pytest.skip("cuDNN Frontend does not support QGEGLU on this device")
 
         split_sizes = [split_alignment * (i + 1) for i in range(group_size)]
         random.shuffle(split_sizes)
@@ -2707,11 +3428,6 @@ class TestGroupedMLPFusedOp:
         """Recomputing the activation in the backward matches saving it in the forward."""
         if not te.ops.fused.GroupedMLP_CuTeGEMMUnary.is_supported():
             pytest.skip("Fused grouped MLP is not supported on this system")
-        if (
-            activation == "scaled_tanh_srelu"
-            and not grouped_mlp_module._cudnn_frontend_supports_grouped_gemm_srelu_tanh()
-        ):
-            pytest.skip("Installed cuDNN frontend lacks tanh_clamp_scale")
         if bias and quantization == "nvfp4_rht":
             pytest.skip("NVFP4 SReLU grouped MLP coverage is limited to no-bias")
 
@@ -2746,9 +3462,27 @@ class TestGroupedMLPFusedOp:
         if bias:
             torch.testing.assert_close(on["fc1_db"], off["fc1_db"], **tols)
             torch.testing.assert_close(on["fc2_db"], off["fc2_db"], **tols)
-        assert_close_rms(
-            on["fc2_dw"], off["fc2_dw"], rtol=self._RECOMPUTE_FC2_WGRAD_RMS_TOL[quantization]
+        # The dSReLU kernel regenerates fc2_x bit-exactly from the saved pre-activation and
+        # the NVFP4 backward re-quantizes it with the forward amax, so FC2's weight gradient
+        # matches bitwise. This needs a cuDNN frontend whose forward kernels round the
+        # accumulator through C's dtype before the activation; older versions regenerate a
+        # tensor that differs by a few BF16 ulps, hence the tolerance. Support for the tanh
+        # clamp in the Hadamard-fused kernel marks such a frontend, so only the clamped
+        # SReLU is checked bitwise. MXFP8 quantizes the regenerated tensor inside the
+        # dSReLU kernel with its own scales.
+        regenerates_fc2_x_bitwise = (
+            grouped_mlp_module._cudnn_frontend_supports_grouped_gemm_srelu_tanh_hadamard()
         )
+        if (
+            quantization == "nvfp4_rht"
+            and activation == "scaled_tanh_srelu"
+            and regenerates_fc2_x_bitwise
+        ):
+            torch.testing.assert_close(on["fc2_dw"], off["fc2_dw"], rtol=0, atol=0)
+        else:
+            assert_close_rms(
+                on["fc2_dw"], off["fc2_dw"], rtol=self._RECOMPUTE_FC2_WGRAD_RMS_TOL[quantization]
+            )
 
     @pytest.mark.parametrize("quantization", ("mxfp8", "nvfp4_rht"))
     def test_grouped_mlp_caller_buffers(
@@ -2887,10 +3621,8 @@ class TestGroupedMLPFusedOp:
         accumulation), so ``main_grad`` after backward equals ``wgrad``
         regardless of the prior contents.
 
-        Also exercises the MegatronFSDP ``zero_out_wgrad`` flag, which is
-        independent of ``main_grad`` and only controls whether the dummy
-        ``param.grad`` returned to autograd is zeroed (so downstream hooks
-        that read ``.grad`` don't see stale bytes from the cached dummy).
+        Also checks both values of the legacy ``zero_out_wgrad`` flag.
+        Neither changes ``main_grad``; autograd receives None in both cases.
         """
 
         if not te.ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported():
@@ -3006,38 +3738,54 @@ class TestGroupedMLPFusedOp:
             _weight_params(test_fc2), expected_main_grads=ref_fc2_grads
         )
 
-    @pytest.mark.parametrize("single_grouped_weight", (False, True))
-    @pytest.mark.parametrize("accumulate_into_main_grad", (False, True))
-    @pytest.mark.parametrize("activation", ("scaled_swiglu", "scaled_clamped_qgeglu"))
-    @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
-    def test_grouped_mlp_cuda_graph_safe_mxfp8(
+    @pytest.mark.parametrize(
+        "single_grouped_weight,accumulate_into_main_grad,activation,quantization,glu_interleave_size",
+        [
+            (packed, accumulate, activation, precision, 32)
+            for packed in (False, True)
+            for accumulate in (False, True)
+            for activation in ("scaled_swiglu", "scaled_clamped_qgeglu")
+            for precision in ("mxfp8", "nvfp4_rht")
+        ]
+        + [
+            (packed, True, "scaled_swiglu", precision, None)
+            for precision, packed in (
+                ("mxfp8", False),
+                ("mxfp8", True),
+                ("nvfp4_rht", False),
+                ("nvfp4_rht_ue5m3", False),
+            )
+        ],
+    )
+    def test_grouped_mlp_cuda_graph_safe(
         self,
         *,
         dtype: torch.dtype = torch.bfloat16,
         single_grouped_weight: bool,
         accumulate_into_main_grad: bool,
         activation: str,
+        quantization: str,
         device: torch.device = "cuda",
         group_size: int = 4,
         hidden_size: int = 256,
         split_alignment: int = 256,
-        glu_interleave_size: int = 32,
+        glu_interleave_size: Optional[int],
         token_padding: int = 2048,
     ) -> None:
-        """Grouped MLP forward+backward should be CUDA graph capturable (MXFP8)."""
+        """Grouped MLP forward+backward should be CUDA graph capturable."""
 
+        maybe_skip_quantization(quantization, device=device, dtype=dtype)
+        if glu_interleave_size is None:
+            precision = "nvfp4" if quantization.startswith("nvfp4") else quantization
+            sf_override = "e5m3" if quantization == "nvfp4_rht_ue5m3" else None
+            if not grouped_mlp_module._cudnn_frontend_supports_gate_then_up(precision, sf_override):
+                pytest.skip("Uninterleaved GLU is unavailable for this scale format")
         if not te.ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported():
-            pytest.skip("MXFP8 fused grouped MLP is not supported on this system")
+            pytest.skip("Fused grouped MLP is not supported on this system")
         if dtype not in (torch.bfloat16, torch.float16):
-            pytest.skip("MXFP8 fused grouped MLP is only supported with BF16/FP16")
-        if activation == "scaled_clamped_qgeglu":
-            if device_is_blackwell:
-                pass
-            elif device_is_rubin:
-                if not _cudnn_frontend_version_at_least("1.30.0"):
-                    pytest.skip("Rubin kernel requires cuDNN Frontend 1.30.0+ for QGEGLU support")
-            else:
-                pytest.skip("cuDNN Frontend does not support QGEGLU on this device")
+            pytest.skip("Fused grouped MLP is only supported with BF16/FP16")
+        if single_grouped_weight and quantization != "mxfp8":
+            pytest.skip("single_grouped_weight is only supported for MXFP8")
 
         split_sizes = [split_alignment * (i + 1) for i in range(group_size)]
         random.shuffle(split_sizes)
@@ -3045,7 +3793,7 @@ class TestGroupedMLPFusedOp:
         # Pad the input tokens to validate the sync-free MOE
         num_active_tokens = split_sizes.sum().item()
         in_shape = (num_active_tokens + token_padding, hidden_size)
-        recipe = make_recipe("mxfp8")
+        recipe = make_recipe(quantization)
         with te.quantized_model_init(enabled=True, recipe=recipe):
             fc1 = te.ops.GroupedLinear(
                 group_size,
@@ -3111,7 +3859,9 @@ class TestGroupedMLPFusedOp:
                 reference_scaled_act,
                 reference_fc2,
             )
-        reference_module.load_state_dict(module.state_dict())
+        with torch.no_grad():
+            for actual, reference in zip(module.parameters(), reference_module.parameters()):
+                reference.copy_(actual)
 
         def _init_main_grads(
             fc1: torch.nn.Module,
@@ -3273,6 +4023,8 @@ class TestGroupedMLPFusedOp:
             )
         expected_out.backward(expected_dy)
 
+        _assert_fused(reference_module)
+
         tols = dtype_tols(dtype)
         # The padded tail is outside every expert and its outputs/gradients are
         # intentionally left uninitialized.
@@ -3293,6 +4045,49 @@ class TestGroupedMLPFusedOp:
         else:
             for graph_grad, param in zip(graph_param_grads, reference_module.parameters()):
                 assert_close(graph_grad, param.grad, **tols)
+
+    @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+    def test_grouped_mlp_nvfp4_rejects_single_grouped_weight(
+        self,
+        monkeypatch,
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device = "cuda",
+        group_size: int = 4,
+        hidden_size: int = 256,
+        split_alignment: int = 256,
+    ) -> None:
+        """NVFP4 with a single grouped weight fails with a clear error, not inside a kernel."""
+        if not te.ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported():
+            pytest.skip("Fused grouped MLP is not supported on this system")
+        monkeypatch.delenv("NVTE_DISABLE_CUDNN_UNFUSED_GEMM_IN_GROUPED_MLP", raising=False)
+        monkeypatch.delenv("NVTE_DISABLE_CUTEDSL_WGRAD_FUSED_GROUPED_MLP", raising=False)
+        grouped_mlp_module._cudnn_unfused_gemm_disabled.cache_clear()
+
+        split_sizes = torch.full((group_size,), split_alignment, dtype=torch.int64, device=device)
+        in_shape = (group_size * split_alignment, hidden_size)
+        recipe = make_recipe("nvfp4_rht")
+        with te.quantized_model_init(enabled=True, recipe=recipe):
+            fc_kwargs = dict(
+                bias=False,
+                device=device,
+                dtype=dtype,
+                single_grouped_weight=True,
+                split_alignment=split_alignment,
+            )
+            module = te.ops.Sequential(
+                te.ops.GroupedLinear(group_size, hidden_size, 2 * hidden_size, **fc_kwargs),
+                te.ops.ScaledSwiGLU(glu_interleave_size=32),
+                te.ops.GroupedLinear(group_size, hidden_size, hidden_size, **fc_kwargs),
+            )
+        x = torch.randn(in_shape, device=device, dtype=dtype)
+        probs = torch.randn((in_shape[0],), device=device, dtype=dtype)
+        try:
+            with pytest.raises(NotImplementedError, match="single_grouped_weight=True"):
+                with te.autocast(enabled=True, recipe=recipe):
+                    module(x, split_sizes, probs, split_sizes)
+        finally:
+            grouped_mlp_module._cudnn_unfused_gemm_disabled.cache_clear()
 
     # (group_size, tokens_per_group): token counts chosen so the quantized inputs' byte sizes
     # never coincide with a weight's, which the saved-tensor counting below relies on.
@@ -3393,6 +4188,252 @@ class TestGroupedMLPFusedOp:
         for p in module.parameters():
             assert p.grad is not None and torch.isfinite(p.grad).all()
 
+    def _run_fc1_dy_amax_from_dglu_case(
+        self,
+        split_sizes: list[int],
+        expert_scales: list[float],
+        *,
+        fc1_dy_amax_from_dglu: bool,
+        stochastic_rounding: bool,
+        hidden_size: int,
+        device: str = "cuda",
+    ) -> tuple[dict[str, Optional[torch.Tensor]], list[dict], list[dict], torch.Tensor]:
+        """Forward and backward of the fused NVFP4 grouped SwiGLU MLP.
+
+        Sets ``NVTE_NVFP4_RECIPE_FC1_DY_AMAX_FROM_DGLU`` for the run. Returns the gradients,
+        the calls to ``nvfp4_amax_from_dglu_amax`` and the FC1 grad output quantizations
+        recorded by spies on the grouped MLP module, and the input. Each recorded quantization
+        holds the BF16 dy, the quantized grouped dy and, on the dGLU-amax path, the amaxes used.
+        """
+        from transformer_engine.common.recipe import NVFP4BlockScaling
+
+        num_groups = len(split_sizes)
+        num_tokens = sum(split_sizes)
+        fc1_out_features = 2 * hidden_size
+        recipe = NVFP4BlockScaling(
+            disable_rht=False,
+            disable_stochastic_rounding=not stochastic_rounding,
+            disable_2d_quantization=True,
+        )
+
+        torch.manual_seed(1234)
+        x = (torch.rand(num_tokens, hidden_size, device=device) - 0.5) * 0.5
+        x = x.to(torch.bfloat16).requires_grad_()
+        probs = torch.rand(num_tokens, device=device).to(torch.bfloat16).requires_grad_()
+        # Very different per-expert gradient magnitudes, so that a misplaced per-expert amax
+        # would show up.
+        dy = (torch.rand(num_tokens, hidden_size, device=device) - 0.5) * 0.5
+        dy *= torch.repeat_interleave(
+            torch.tensor(expert_scales, device=device), torch.tensor(split_sizes, device=device)
+        )[:, None]
+        dy = dy.to(torch.bfloat16)
+        fc1_ws = [
+            ((torch.rand(fc1_out_features, hidden_size, device=device) - 0.5) * 0.5)
+            for _ in range(num_groups)
+        ]
+        fc2_ws = [
+            ((torch.rand(hidden_size, hidden_size, device=device) - 0.5) * 0.5)
+            for _ in range(num_groups)
+        ]
+
+        fc_kwargs = dict(bias=False, device=device, dtype=torch.bfloat16, split_alignment=256)
+        fc1 = te.ops.GroupedLinear(num_groups, hidden_size, fc1_out_features, **fc_kwargs)
+        fc2 = te.ops.GroupedLinear(num_groups, hidden_size, hidden_size, **fc_kwargs)
+        with torch.no_grad():
+            for idx in range(num_groups):
+                getattr(fc1, f"weight{idx}").copy_(fc1_ws[idx])
+                getattr(fc2, f"weight{idx}").copy_(fc2_ws[idx])
+        module = te.ops.Sequential(fc1, te.ops.ScaledSwiGLU(glu_interleave_size=32), fc2)
+
+        calls = []
+        fc1_dy_quantizations = []
+        orig_amax = grouped_mlp_module.nvfp4_amax_from_dglu_amax
+        orig_quantize = grouped_mlp_module._group_quantize_for_grouped_mlp
+        orig_quantize_with_amax = grouped_mlp_module._group_quantize_with_amax_for_grouped_mlp
+
+        def spy_amax(dglu_amax, num_groups, with_rht):
+            rowwise, columnwise = orig_amax(dglu_amax, num_groups, with_rht)
+            calls.append(
+                {
+                    "dglu_amax": dglu_amax.detach().clone(),
+                    "num_groups": num_groups,
+                    "with_rht": with_rht,
+                    "rowwise_amax": rowwise,
+                    "columnwise_amax": columnwise,
+                }
+            )
+            return rowwise, columnwise
+
+        def snapshot(out):
+            return {
+                name: None if getattr(out, name) is None else getattr(out, name).detach().clone()
+                for name in ("rowwise_data", "scale_inv", "amax", "columnwise_amax")
+            }
+
+        def is_fc1_dy(tensor):
+            return tensor.dim() == 2 and tensor.shape == (num_tokens, fc1_out_features)
+
+        def spy_quantize(tensor, *args, **kwargs):
+            out = orig_quantize(tensor, *args, **kwargs)
+            if is_fc1_dy(tensor):
+                fc1_dy_quantizations.append(
+                    {"dy": tensor.detach().clone(), "out": snapshot(out), "path": "default"}
+                )
+            return out
+
+        def spy_quantize_with_amax(
+            tensor, quantizer, num_groups, split_sizes, rowwise, columnwise, **kw
+        ):
+            out = orig_quantize_with_amax(
+                tensor, quantizer, num_groups, split_sizes, rowwise, columnwise, **kw
+            )
+            if calls and rowwise is calls[-1]["rowwise_amax"]:
+                assert columnwise is calls[-1]["columnwise_amax"]
+                fc1_dy_quantizations.append(
+                    {
+                        "dy": tensor.detach().clone(),
+                        "out": snapshot(out),
+                        "path": "dglu_amax",
+                        "rowwise_amax": rowwise.clone(),
+                        "columnwise_amax": columnwise.clone(),
+                    }
+                )
+            return out
+
+        split_sizes_t = torch.tensor(split_sizes, dtype=torch.int, device=device)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv(
+                "NVTE_NVFP4_RECIPE_FC1_DY_AMAX_FROM_DGLU", "1" if fc1_dy_amax_from_dglu else "0"
+            )
+            patch.setattr(grouped_mlp_module, "nvfp4_amax_from_dglu_amax", spy_amax)
+            patch.setattr(grouped_mlp_module, "_group_quantize_for_grouped_mlp", spy_quantize)
+            patch.setattr(
+                grouped_mlp_module,
+                "_group_quantize_with_amax_for_grouped_mlp",
+                spy_quantize_with_amax,
+            )
+            grouped_mlp_module._use_fc1_dy_amax_from_dglu.cache_clear()
+            try:
+                with te.autocast(enabled=True, recipe=recipe):
+                    y = module(x, split_sizes_t, probs, split_sizes_t)
+                y.backward(dy)
+            finally:
+                grouped_mlp_module._use_fc1_dy_amax_from_dglu.cache_clear()
+        torch.cuda.synchronize()
+
+        backward_ops = module._module_groups[0]._backward_ops
+        assert len(backward_ops) == 1
+        assert isinstance(backward_ops[0][0], te.ops.fused.GroupedMLP_CuTeGEMMGLU)
+
+        grads = {"x": x.grad, "probs": probs.grad}
+        for idx in range(num_groups):
+            grads[f"fc1_w{idx}"] = getattr(fc1, f"weight{idx}").grad
+            grads[f"fc2_w{idx}"] = getattr(fc2, f"weight{idx}").grad
+        return grads, calls, fc1_dy_quantizations, x.detach()
+
+    @pytest.mark.skipif(not nvfp4_available, reason=reason_for_no_nvfp4)
+    @pytest.mark.parametrize("stochastic_rounding", (False, True), ids=("rn", "sr"))
+    def test_nvfp4_fc1_dy_amax_from_dglu(
+        self,
+        stochastic_rounding: bool,
+        *,
+        hidden_size: int = 256,
+    ) -> None:
+        """``NVTE_NVFP4_RECIPE_FC1_DY_AMAX_FROM_DGLU`` in the fused NVFP4 backward.
+
+        Runs with empty experts. Checks that the dGLU-amax branch runs only with the flag,
+        that the amaxes it uses are the exact amaxes of the BF16 FC1 grad output per expert
+        (and four times that for the post-RHT columnwise amax), and compares the gradients
+        against the default path.
+        """
+        if not te.ops.fused.GroupedMLP_CuTeGEMMGLU.is_supported():
+            pytest.skip("Fused grouped MLP is not supported on this system")
+        split_sizes = [512, 0, 256, 768, 0, 256]
+        expert_scales = [1.0, 1.0, 64.0, 1.0 / 32.0, 1.0, 4.0]
+        num_groups = len(split_sizes)
+        bounds = [0]
+        for size in split_sizes:
+            bounds.append(bounds[-1] + size)
+
+        def grad_or_zeros(grad):
+            return torch.zeros(1, device="cuda") if grad is None else grad
+
+        def rel_err(a, b):
+            return ((a - b).norm() / b.norm()).item()
+
+        grads_off, calls_off, quant_off, x = self._run_fc1_dy_amax_from_dglu_case(
+            split_sizes,
+            expert_scales,
+            fc1_dy_amax_from_dglu=False,
+            stochastic_rounding=stochastic_rounding,
+            hidden_size=hidden_size,
+        )
+        grads_on, calls_on, quant_on, _ = self._run_fc1_dy_amax_from_dglu_case(
+            split_sizes,
+            expert_scales,
+            fc1_dy_amax_from_dglu=True,
+            stochastic_rounding=stochastic_rounding,
+            hidden_size=hidden_size,
+        )
+
+        # The new branch runs only with the flag.
+        assert not calls_off
+        assert [q["path"] for q in quant_off] == ["default"]
+        assert len(calls_on) == 1
+        assert [q["path"] for q in quant_on] == ["dglu_amax"]
+        call, q_on, q_off = calls_on[0], quant_on[0], quant_off[0]
+        assert call["num_groups"] == num_groups
+        assert call["with_rht"]
+        assert call["dglu_amax"].numel() == 2 * num_groups
+
+        # The BF16 dy is the same in both runs (the FC2 dgrad does not depend on the flag).
+        dy = q_on["dy"]
+        assert torch.equal(dy, q_off["dy"])
+
+        rowwise_amax = q_on["rowwise_amax"]
+        for idx in range(num_groups):
+            dy_expert = dy[bounds[idx] : bounds[idx + 1]]
+            if dy_expert.numel() == 0:
+                # Empty expert: no amax from the epilogue, clamped to zero.
+                assert rowwise_amax[idx].item() == 0.0
+                continue
+            expected = dy_expert.abs().amax().float()
+            # Bitwise: the epilogue reduces FP32 values, the output is their BF16 rounding.
+            assert rowwise_amax[idx] == expected, (idx, rowwise_amax[idx].item(), expected.item())
+        assert torch.equal(q_on["columnwise_amax"], rowwise_amax * NVFP4_RHT_AMAX_BOUND)
+
+        # The default path's exact rowwise amax matches; the bound is >= its post-RHT amax.
+        out_on, out_off = q_on["out"], q_off["out"]
+        assert torch.equal(out_on["amax"].view(-1), out_off["amax"].view(-1))
+        assert torch.equal(out_on["amax"].view(-1), rowwise_amax)
+        assert torch.all(out_on["columnwise_amax"].view(-1) >= out_off["columnwise_amax"].view(-1))
+        if not stochastic_rounding:
+            # Row-wise (dgrad) operand is bit-identical to the default path.
+            assert torch.equal(out_on["rowwise_data"], out_off["rowwise_data"])
+            assert torch.equal(out_on["scale_inv"], out_off["scale_inv"])
+
+        # Gradients that do not depend on the FC1 dy columnwise operand are unchanged.
+        names = ["probs"] + [f"fc2_w{idx}" for idx in range(num_groups)]
+        if not stochastic_rounding:
+            names.append("x")
+        for name in names:
+            assert torch.equal(grad_or_zeros(grads_on[name]), grad_or_zeros(grads_off[name])), name
+        if stochastic_rounding:
+            torch.testing.assert_close(grads_on["x"], grads_off["x"], rtol=0.25, atol=0.5)
+
+        # FC1 wgrad: against the BF16 reference dy^T x per expert, the error with the looser
+        # columnwise amax stays within 5% of the error with the exact amax.
+        for idx in range(num_groups):
+            lo, hi = bounds[idx], bounds[idx + 1]
+            if lo == hi:
+                assert not torch.any(grad_or_zeros(grads_on[f"fc1_w{idx}"]))
+                assert not torch.any(grad_or_zeros(grads_off[f"fc1_w{idx}"]))
+                continue
+            ref = dy[lo:hi].float().t() @ x[lo:hi].float()
+            err_on = rel_err(grads_on[f"fc1_w{idx}"].float(), ref)
+            err_off = rel_err(grads_off[f"fc1_w{idx}"].float(), ref)
+            assert err_on <= err_off * 1.05 + 1e-3, (idx, err_on, err_off)
+
 
 # ---------------------------------------------------------------------------------------------
 # DistributedWeight dispatch in the fused grouped MLP.
@@ -3467,7 +4508,7 @@ class _FakeDistWeight(torch.nn.Parameter):
         for w, g in zip(self._group, wl):
             w.main_grad.add_(g.to(w.main_grad.dtype))
             w.grad_added_to_main_grad = True
-        return [torch.zeros_like(g) for g in wl]
+        return None  # real gradients are already in main_grad
 
     def grad_buffer(self):
         return torch.empty_like(self.data)
@@ -3539,17 +4580,32 @@ def _assert_fused(module) -> None:
 class TestGroupedMLPDistributedWeight:
     """DistributedWeight (e.g. GTP) dispatch in the fused grouped MLP; see the notes above."""
 
-    @pytest.mark.parametrize("outer_recipe", (None, "nvfp4"))
-    @pytest.mark.parametrize("gather_quantized", (False, True))
+    @pytest.mark.parametrize(
+        "outer_recipe,gather_quantized,glu_interleave_size,quantization,group_size,row_shards",
+        [
+            (outer, quantized, layout, "mxfp8", 4, False)
+            for outer in (None, "nvfp4")
+            for quantized in (False, True)
+            for layout in (None, 32)
+        ]
+        + [
+            (None, False, None, precision, groups, True)
+            for precision in (None, "mxfp8", "nvfp4_rht")
+            for groups in (1, 3)
+        ],
+    )
     def test_fused_grouped_mlp_distributed_weight(
         self,
         outer_recipe,
         gather_quantized,
+        quantization,
+        group_size,
+        row_shards,
+        traced_cudnn_grouped_glu_wrappers,
         *,
-        group_size: int = 4,
         hidden_size: int = 256,
         split_alignment: int = 256,
-        glu_interleave_size: int = 32,
+        glu_interleave_size: Optional[int],
         dtype: torch.dtype = torch.bfloat16,
         device: str = "cuda",
     ) -> None:
@@ -3560,7 +4616,17 @@ class TestGroupedMLPDistributedWeight:
         whose gathered tensors must pass through. ``outer_recipe="nvfp4"`` wraps the per-module
         MXFP8 autocast in a global NVFP4 one, as Megatron does for an overridden expert MLP.
         """
+        if row_shards:
+            self._check_sharded_weights_rematerialize(
+                quantization, group_size, traced_cudnn_grouped_glu_wrappers
+            )
+            return
         _skip_unless_fused_mxfp8_supported(device, dtype)
+        if (
+            glu_interleave_size is None
+            and not grouped_mlp_module._cudnn_frontend_supports_gate_then_up()
+        ):
+            pytest.skip("Uninterleaved GLU is unavailable")
         if outer_recipe == "nvfp4" and not nvfp4_available:
             pytest.skip(reason_for_no_nvfp4)
         torch.manual_seed(0)
@@ -3646,7 +4712,210 @@ class TestGroupedMLPDistributedWeight:
             )
             for w in (fc1_w, fc2_w):
                 assert w.grad_added_to_main_grad is True
-                assert w.grad is not None, "distributed weights receive a dummy .grad"
+                assert w.grad is None, "distributed weights leave .grad unset"
+
+    def _check_sharded_weights_rematerialize(
+        self, quantization, num_groups, traced_cudnn_grouped_glu_wrappers
+    ):
+        """Real fused GEMMs consume fresh full weights through the generic protocol.
+
+        Singleton shared/dense MLPs have no routed-expert metadata. Three groups also cover
+        an empty expert. The second step changes weight values and storage, while shard
+        main gradients accumulate; stale materialization/pointer caches cannot pass.
+        """
+        precision = {None: "bf16", "mxfp8": "mxfp8", "nvfp4_rht": "nvfp4"}[quantization]
+        if not grouped_mlp_module._cudnn_frontend_supports_gate_then_up(precision):
+            pytest.skip("Uninterleaved GLU is unavailable")
+        torch.manual_seed(123)
+        recipe = make_recipe(quantization)
+        module, fc1, fc2 = _make_dist_grouped_mlp(
+            num_groups, 256, 256, None, torch.bfloat16, "cuda"
+        )
+        reference, ref_fc1, ref_fc2 = _make_dist_grouped_mlp(
+            num_groups, 256, 256, None, torch.bfloat16, "cuda"
+        )
+        reference.load_state_dict(module.state_dict())
+        leaders = [_shard_grouped_linear(fc1), _shard_grouped_linear(fc2)]
+        reference_main_grads = []
+        for fc in (ref_fc1, ref_fc2):
+            fc._accumulate_into_main_grad = True
+            for weight in fc.parameters():
+                weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+                # Distributed wgrad adds an FP32 GEMM result to main_grad after reduction.
+                # Accumulating inside the NVFP4 GEMM epilogue can fuse the global-scale
+                # multiply with that addition, producing different FP32 rounding.
+                weight.overwrite_main_grad = True
+                weight.grad_added_to_main_grad = False
+                weight.zero_out_wgrad = True
+            reference_main_grads.append(
+                [torch.zeros_like(weight.main_grad) for weight in fc.parameters()]
+            )
+        split_sizes = torch.tensor(
+            [512] if num_groups == 1 else [256, 0, 512], device="cuda", dtype=torch.int32
+        )
+        total_tokens = int(split_sizes.sum().item())
+        fused_cls = (
+            grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+            if quantization is None
+            else grouped_mlp_module.GroupedMLP_CuTeGEMMGLU
+        )
+        old_storage = []
+        for step in range(2):
+            if step:
+                for leader, ref_fc in zip(leaders, (ref_fc1, ref_fc2)):
+                    old_storage.extend(leader._full)
+                    leader._full = [torch.randn_like(w) * 0.03125 for w in leader._full]
+                    with torch.no_grad():
+                        for idx, (full, shard) in enumerate(zip(leader._full, leader._group)):
+                            old_storage.append(shard.data)
+                            shard.data = full[: shard.shape[0]].clone()
+                            getattr(ref_fc, f"weight{idx}").copy_(full)
+            x0 = torch.randn(total_tokens, 256, device="cuda", dtype=torch.bfloat16)
+            p0 = torch.rand(total_tokens, device="cuda", dtype=torch.float32)
+            dy = torch.randn_like(x0)
+            results = []
+            for mod in (module, reference):
+                x, probs = x0.clone().requires_grad_(), p0.clone().requires_grad_()
+                with te.autocast(enabled=recipe is not None, recipe=recipe):
+                    y = mod(x, split_sizes, probs, split_sizes)
+                y.backward(dy)
+                assert isinstance(mod._module_groups[0]._forward_ops[0][0], fused_cls)
+                results.append((y, x.grad, probs.grad))
+            for index, (actual, expected) in enumerate(zip(*results)):
+                tolerance = dtype_tols(torch.bfloat16) if index == 2 else dict(rtol=0, atol=0)
+                torch.testing.assert_close(actual, expected, **tolerance)
+            for leader, ref_fc, accumulated in zip(
+                leaders, (ref_fc1, ref_fc2), reference_main_grads
+            ):
+                for idx, shard in enumerate(leader._group):
+                    accumulated[idx].add_(getattr(ref_fc, f"weight{idx}").main_grad)
+                    expected = accumulated[idx][: shard.shape[0]]
+                    torch.testing.assert_close(shard.main_grad, expected, rtol=0, atol=0)
+                    assert shard.grad_added_to_main_grad
+        for leader in leaders:
+            assert leader.calls == {"fwd": 2, "bwd": 2, "finalize": 2}
+        calls = traced_cudnn_grouped_glu_wrappers
+        expected_forward = "fwd_hadamard" if quantization == "nvfp4_rht" else "fwd"
+        assert any(call["kind"] == expected_forward for call in calls)
+        assert any(call["kind"] == "bwd" for call in calls)
+        assert all(call.get("glu_layout") == "gate_then_up" for call in calls)
+        if num_groups > 1:
+            assert all(call.get("weight_mode") == "discrete" for call in calls)
+
+    @pytest.mark.parametrize("quantization", (None, "mxfp8", "nvfp4_rht"))
+    def test_sharded_empty_batch(self, quantization):
+        """An empty rank still joins distributed-weight collectives."""
+        self.test_empty_batch_main_grad(quantization, overwrite=False, sharded=True)
+
+    @pytest.mark.parametrize("quantization", (None, "mxfp8", "nvfp4_rht"))
+    @pytest.mark.parametrize("overwrite", (False, True))
+    def test_empty_batch_main_grad(self, quantization, overwrite, *, sharded=False):
+        """Empty GEMMs zero overwritten gradients and preserve accumulated gradients."""
+        precision = {None: "bf16", "mxfp8": "mxfp8", "nvfp4_rht": "nvfp4"}[quantization]
+        if not grouped_mlp_module._cudnn_frontend_supports_gate_then_up(precision):
+            pytest.skip("Uninterleaved GLU is unavailable")
+        recipe = make_recipe(quantization)
+        module, fc1, fc2 = _make_dist_grouped_mlp(3, 256, 256, None, torch.bfloat16, "cuda")
+        leaders = [_shard_grouped_linear(fc1), _shard_grouped_linear(fc2)] if sharded else []
+        if not sharded:
+            for fc in (fc1, fc2):
+                fc._accumulate_into_main_grad = True
+        for weight in module.parameters():
+            weight.main_grad = torch.full_like(weight, 0.125, dtype=torch.float32)
+            weight.overwrite_main_grad = overwrite
+            weight.grad_added_to_main_grad = False
+            weight.zero_out_wgrad = True
+        split_sizes = torch.zeros(3, device="cuda", dtype=torch.int32)
+        x = torch.empty(0, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        probs = torch.empty(0, device="cuda", dtype=torch.float32, requires_grad=True)
+        with te.autocast(enabled=recipe is not None, recipe=recipe):
+            y = module(x, split_sizes, probs, split_sizes)
+        y.backward(torch.empty_like(y))
+        fused_cls = (
+            grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+            if quantization is None
+            else grouped_mlp_module.GroupedMLP_CuTeGEMMGLU
+        )
+        assert isinstance(module._module_groups[0]._forward_ops[0][0], fused_cls)
+        assert y.shape == x.shape and x.grad.shape == x.shape
+        assert probs.grad.shape == probs.shape
+        for leader in leaders:
+            assert leader.calls == {"fwd": 1, "bwd": 1, "finalize": 1}
+        for weight in module.parameters():
+            assert weight.grad_added_to_main_grad
+            expected = torch.full_like(weight.main_grad, 0.0 if overwrite else 0.125)
+            torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("quantization", (None, "mxfp8", "nvfp4_rht"))
+    @pytest.mark.parametrize("overwrite", (False, True))
+    def test_external_main_grad_refresh(
+        self, quantization, overwrite, traced_cudnn_grouped_glu_wrappers
+    ):
+        """Refresh externally owned gradient buffers after weight/gradient rematerialization.
+
+        FSDP changes storage while preserving parameter objects. Exercise its get_main_grad
+        contract with real fused GEMMs, both overwrite and accumulation, and a NaN sentinel
+        in the stale buffer. A separate full-weight fused run supplies numerical gradients.
+        """
+        precision = {None: "bf16", "mxfp8": "mxfp8", "nvfp4_rht": "nvfp4"}[quantization]
+        if not grouped_mlp_module._cudnn_frontend_supports_gate_then_up(precision):
+            pytest.skip("Uninterleaved GLU is unavailable")
+        torch.manual_seed(456)
+        recipe = make_recipe(quantization)
+        module, fc1, fc2 = _make_dist_grouped_mlp(3, 256, 256, None, torch.bfloat16, "cuda")
+        reference, ref_fc1, ref_fc2 = _make_dist_grouped_mlp(
+            3, 256, 256, None, torch.bfloat16, "cuda"
+        )
+        reference.load_state_dict(module.state_dict())
+        for fc in (fc1, fc2, ref_fc1, ref_fc2):
+            fc._accumulate_into_main_grad = True
+        split_sizes = torch.tensor([256, 0, 512], device="cuda", dtype=torch.int32)
+        parameters = list(module.parameters())
+        reference_parameters = list(reference.parameters())
+        old_storage = []
+        for step in range(2):
+            stale_grads = []
+            for weight, ref_weight in zip(parameters, reference_parameters):
+                # Keep the old allocation alive so a stale device pointer reads different bytes.
+                old_storage.append(weight.data)
+                weight.data = torch.randn_like(weight) * 0.03125
+                with torch.no_grad():
+                    ref_weight.copy_(weight)
+                fresh_grad = torch.full_like(weight, 0.125 + step, dtype=torch.float32)
+                weight.main_grad = torch.full_like(fresh_grad, float("nan"))
+                stale_grads.append(weight.main_grad)
+                weight.__fsdp_param__ = True
+                weight.get_main_grad = lambda buffer=fresh_grad: buffer
+                ref_weight.main_grad = fresh_grad.clone()
+                for param in (weight, ref_weight):
+                    param.overwrite_main_grad = overwrite
+                    param.grad_added_to_main_grad = False
+                    param.zero_out_wgrad = True
+                    param.grad = None
+            x0 = torch.randn(768, 256, device="cuda", dtype=torch.bfloat16)
+            p0 = torch.rand(768, device="cuda", dtype=torch.float32)
+            dy = torch.randn_like(x0)
+            results = []
+            for mod in (module, reference):
+                x, probs = x0.clone().requires_grad_(), p0.clone().requires_grad_()
+                with te.autocast(enabled=recipe is not None, recipe=recipe):
+                    y = mod(x, split_sizes, probs, split_sizes)
+                y.backward(dy)
+                results.append((y, x.grad, probs.grad))
+            for index, (actual, expected) in enumerate(zip(*results)):
+                tolerance = dtype_tols(torch.bfloat16) if index == 2 else dict(rtol=0, atol=0)
+                torch.testing.assert_close(actual, expected, **tolerance)
+            for weight, ref_weight, stale in zip(parameters, reference_parameters, stale_grads):
+                assert weight.main_grad is weight.get_main_grad()
+                assert torch.isnan(stale).all(), "the retired gradient buffer was overwritten"
+                assert weight.grad_added_to_main_grad
+                torch.testing.assert_close(weight.main_grad, ref_weight.main_grad, rtol=0, atol=0)
+        calls = traced_cudnn_grouped_glu_wrappers
+        expected_forward = "fwd_hadamard" if quantization == "nvfp4_rht" else "fwd"
+        assert any(call["kind"] == expected_forward for call in calls)
+        assert any(call["kind"] == "bwd" for call in calls)
+        assert all(call.get("glu_layout") == "gate_then_up" for call in calls)
+        assert all(call.get("weight_mode") == "discrete" for call in calls)
 
     def test_quantize_unquantized_weights_passes_through_quantized(
         self,
@@ -3684,6 +4953,7 @@ class TestGroupedMLPDistributedWeight:
         )
 
     @pytest.mark.parametrize("later_recipe", (None, "nvfp4"), ids=["no-recipe", "nvfp4"])
+    @pytest.mark.parametrize("glu_interleave_size", (None, 32))
     def test_backward_after_recipe_change(
         self,
         later_recipe,
@@ -3691,7 +4961,7 @@ class TestGroupedMLPDistributedWeight:
         group_size: int = 4,
         hidden_size: int = 256,
         split_alignment: int = 256,
-        glu_interleave_size: int = 32,
+        glu_interleave_size: Optional[int],
         dtype: torch.dtype = torch.bfloat16,
         device: str = "cuda",
     ) -> None:
@@ -3703,6 +4973,11 @@ class TestGroupedMLPDistributedWeight:
         quantize the MXFP8 graph's weights in the wrong format (``later_recipe="nvfp4"``).
         """
         _skip_unless_fused_mxfp8_supported(device, dtype)
+        if (
+            glu_interleave_size is None
+            and not grouped_mlp_module._cudnn_frontend_supports_gate_then_up()
+        ):
+            pytest.skip("Uninterleaved GLU is unavailable")
         if later_recipe == "nvfp4" and not nvfp4_available:
             pytest.skip(reason_for_no_nvfp4)
         torch.manual_seed(0)
@@ -3805,7 +5080,23 @@ class TestGroupedMLPDeterminism:
         else:
             monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", allow_nondeterministic)
         torch.use_deterministic_algorithms(torch_flag)
-        assert grouped_mlp_module._deterministic_algorithms_required() is expected
+        assert grouped_mlp_module._deterministic_requested() is expected
+
+    def test_bf16_refuses_determinism(self, monkeypatch) -> None:
+        """The BF16 dGLU reduces ``dprob`` with atomics, so a determinism request raises."""
+        if not grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16.is_supported():
+            pytest.skip("BF16 fused grouped MLP is not supported on this system")
+
+        monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
+        with pytest.raises(RuntimeError, match="dprob"):
+            TestGroupedMLPFusedOp().test_grouped_mlp(
+                enable_fusion=True,
+                bias=False,
+                hidden_size=128,
+                quantization=None,
+                single_grouped_weight=False,
+                activation="scaled_swiglu",
+            )
 
     @pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
     @pytest.mark.parametrize(
@@ -4113,3 +5404,843 @@ def test_grouped_gemm_quant_cute_matches_mxfp8_quantized() -> None:
         d_cute = d_cute.squeeze(-1)
     tols = dtype_tols(torch.bfloat16)
     assert_close(d_cute[:total_m].float(), ref, **tols)
+
+
+# ---------------------------------------------------------------------------
+# BF16 fused grouped MLP (GroupedMLP_CuTeGEMMGLUBf16)
+# ---------------------------------------------------------------------------
+#
+# Matcher and contract tests stub ``is_supported`` and run on any CUDA device; the
+# end-to-end ones need SM100. ``test_grouped_mlp`` covers numerics with
+# ``quantization=None``.
+
+
+def _bf16_mlp_ops(
+    *,
+    num_groups: int = 1,
+    in_features: int = 64,
+    ffn_hidden: int = 128,
+    activation=None,
+    bias: bool = False,
+    dtype: torch.dtype = torch.bfloat16,
+    fc1_scale_bias: bool = False,
+    fc2_scale_bias: bool = False,
+    **linear_kwargs,
+):
+    """Build a GroupedLinear + GLU + GroupedLinear triple."""
+    fc1 = te.ops.GroupedLinear(
+        num_groups,
+        in_features,
+        2 * ffn_hidden,
+        bias=bias,
+        device="cuda",
+        dtype=dtype,
+        split_alignment=256,
+        scale_bias=fc1_scale_bias,
+        **linear_kwargs,
+    )
+    if activation is None:
+        activation = te.ops.ScaledSwiGLU(glu_interleave_size=32)
+    fc2 = te.ops.GroupedLinear(
+        num_groups,
+        ffn_hidden,
+        in_features,
+        bias=bias,
+        device="cuda",
+        dtype=dtype,
+        split_alignment=256,
+        scale_bias=fc2_scale_bias,
+        **linear_kwargs,
+    )
+    return [fc1, activation, fc2]
+
+
+def _bf16_mlp_inputs(ops, num_groups: int, tokens_per_group: int = 256):
+    """Split sizes, input, and routing probs for ``_bf16_mlp_ops``."""
+    total_tokens = num_groups * tokens_per_group
+    split_sizes = torch.full((num_groups,), tokens_per_group, dtype=torch.int32, device="cuda")
+    x = torch.randn(total_tokens, ops[0].in_features, dtype=torch.bfloat16, device="cuda")
+    probs = torch.rand(total_tokens, dtype=torch.bfloat16, device="cuda")
+    return split_sizes, x, probs
+
+
+class _ShardedBf16Weight(torch.nn.Parameter):
+    """Single-process fake DistributedWeight leader over row-sharded expert weights.
+
+    Each parameter holds the first half of its rows (rank 0 of two). The leader gathers
+    the full weights (``_full``), and ``finalize_group_grads`` adds rank 0's rows of each
+    wgrad to ``main_grad``, like a reduce-scatter.
+    """
+
+    is_distributed_weight = True
+
+    def materialize_group_for_forward(self):
+        self.calls["fwd"] += 1
+        return [w.clone() for w in self._full]
+
+    def materialize_group_for_backward(self):
+        self.calls["bwd"] += 1
+        return [w.clone() for w in self._full]
+
+    def finalize_group_grads(self, wgrads):
+        self.calls["finalize"] += 1
+        wgrads = list(wgrads) if isinstance(wgrads, (list, tuple)) else [wgrads]
+        for shard, wgrad in zip(self._group, wgrads):
+            shard.main_grad.add_(wgrad[: shard.shape[0]].float())
+            shard.grad_added_to_main_grad = True
+        return [torch.zeros_like(shard) for shard in self._group]
+
+    def grad_buffer(self):
+        return self.data
+
+
+def _shard_grouped_linear(fc) -> _ShardedBf16Weight:
+    """Replace ``fc``'s per-expert weights with row shards led by a ``_ShardedBf16Weight``."""
+    full = [getattr(fc, f"weight{idx}").detach().clone() for idx in range(fc.num_groups)]
+    rows = fc.out_features // 2
+    shards = []
+    for idx, weight in enumerate(full):
+        cls = _ShardedBf16Weight if idx == 0 else torch.nn.Parameter
+        shard = cls(weight[:rows].clone())
+        shard.main_grad = torch.zeros(rows, fc.in_features, dtype=torch.float32, device="cuda")
+        shard.grad_added_to_main_grad = False
+        setattr(fc, f"weight{idx}", shard)
+        shards.append(shard)
+    leader = shards[0]
+    leader._full = full
+    leader._group = shards
+    leader.calls = {"fwd": 0, "bwd": 0, "finalize": 0}
+    return leader
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+class TestGroupedMLPBf16FusedOp:
+    """Tests for the BF16 fused grouped MLP."""
+
+    @staticmethod
+    def _fuse(monkeypatch, ops, recipe):
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        monkeypatch.setattr(fused_cls, "is_supported", classmethod(lambda cls: True))
+        return (
+            grouped_mlp_module.fuse_bf16_grouped_mlp_ops(
+                ops, recipe=recipe, fused_op_cls=fused_cls
+            ),
+            fused_cls,
+        )
+
+    @staticmethod
+    def _assert_declined(fused, ops, fused_cls, msg="") -> None:
+        """Same ops in the same order and nothing fused (the list itself may be new)."""
+        assert list(fused) == list(ops), msg
+        assert not any(isinstance(op, fused_cls) for op in fused), msg
+
+    @staticmethod
+    def _skip_unless_bf16_fusion() -> None:
+        if not grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16.is_supported():
+            pytest.skip("BF16 fused grouped MLP is not supported on this system")
+
+    @pytest.mark.parametrize(
+        "arch,version_ok,has_flag,has_rubin,expected",
+        (
+            ((10, 0), True, True, False, True),
+            ((10, 3), True, True, False, True),
+            ((10, 7), True, True, False, False),  # Older FE on Rubin
+            ((10, 7), True, True, True, True),
+            ((10, 0), False, True, False, False),  # cuDNN frontend older than 1.32.0
+            ((10, 0), True, False, False, False),  # develop before PR #1602
+        ),
+    )
+    def test_is_supported(
+        self, monkeypatch, arch, version_ok, has_flag, has_rubin, expected
+    ) -> None:
+        """Rubin additionally requires an explicit FE capability, not just a version."""
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        monkeypatch.setattr(grouped_mlp_module, "get_device_compute_capability", lambda: arch)
+        monkeypatch.setattr(
+            grouped_mlp_module,
+            "_cudnn_frontend_version_at_least",
+            lambda v: (
+                version_ok if v == grouped_mlp_module._BF16_MIN_CUDNN_FRONTEND_VERSION else True
+            ),
+        )
+
+        def wrapper(*args, **kwargs):
+            raise AssertionError("support detection must not launch a kernel")
+
+        if has_flag:
+            wrapper.supports_bf16_canonical_layouts = True
+        if has_rubin:
+            wrapper.supports_gate_then_up_archs = ((10, 7),)
+            wrapper.supports_gate_then_up_precisions = ("bf16",)
+            wrapper.supports_glu_layouts = ("gate_then_up",)
+        for getter in (
+            "grouped_gemm_kernel",
+            "grouped_gemm_activation_kernel",
+            "grouped_gemm_dactivation_kernel",
+            "grouped_gemm_wgrad_kernel",
+        ):
+            monkeypatch.setattr(fused_cls, getter, classmethod(lambda cls: wrapper))
+        fused_cls.is_supported.cache_clear()
+        try:
+            assert fused_cls.is_supported() is expected
+        finally:
+            # Computed under stubs; drop it so later tests re-detect.
+            fused_cls.is_supported.cache_clear()
+
+    def test_claims_unquantized_recipes_only(self, monkeypatch) -> None:
+        """BF16 fuses only without a recipe, so it never replaces a quantized fusion."""
+        from transformer_engine.common import recipe as te_recipe
+
+        ops = _bf16_mlp_ops()
+        fused, fused_cls = self._fuse(monkeypatch, ops, None)
+        assert len(fused) == 1 and isinstance(fused[0], fused_cls)
+        assert list(fused[0].basic_ops) == ops
+
+        custom = te_recipe.CustomRecipe(qfactory=lambda role: None)
+        custom.enable_cutedsl_fused_grouped_mlp = True
+        for recipe in (
+            te_recipe.MXFP8BlockScaling(fp8_format=te_recipe.Format.E4M3),
+            te_recipe.NVFP4BlockScaling(),
+            te_recipe.DelayedScaling(),
+            te_recipe.Float8CurrentScaling(),
+            te_recipe.Float8BlockScaling(),
+            custom,
+        ):
+            declined, _ = self._fuse(monkeypatch, ops, recipe)
+            assert declined is ops, f"BF16 matcher must decline {type(recipe).__name__}"
+            assert grouped_mlp_module.fuse_bf16_ops(ops, recipe=recipe) is ops
+
+    def test_declines_non_bf16_dtype(self, monkeypatch) -> None:
+        """FP16/FP32 weights have no BF16 kernel."""
+        for dtype in (torch.float16, torch.float32):
+            ops = _bf16_mlp_ops(dtype=dtype)
+            fused, fused_cls = self._fuse(monkeypatch, ops, None)
+            self._assert_declined(fused, ops, fused_cls, f"BF16 matcher must decline {dtype}")
+
+    @pytest.mark.parametrize(
+        "activation_factory,should_fuse",
+        (
+            (lambda: te.ops.ScaledSwiGLU(glu_interleave_size=32), True),
+            (lambda: te.ops.ScaledClampedQGeGLU(glu_interleave_size=32), True),
+            # The kernel fixes clamp=+/-7.0 and alpha=1.702.
+            (lambda: te.ops.ScaledClampedQGeGLU(glu_interleave_size=32, limit=5.0), False),
+            (lambda: te.ops.ScaledClampedQGeGLU(glu_interleave_size=32, alpha=1.0), False),
+            # No BF16 kernel.
+            (lambda: te.ops.ScaledSiTUGLU(glu_interleave_size=32), False),
+            (lambda: te.ops.ScaledSReLU(), False),
+        ),
+    )
+    def test_activation_coverage(self, monkeypatch, activation_factory, should_fuse) -> None:
+        """SwiGLU and default-constant GeGLU fuse; other activations decline."""
+        ops = _bf16_mlp_ops(activation=activation_factory())
+        fused, fused_cls = self._fuse(monkeypatch, ops, None)
+        if should_fuse:
+            assert len(fused) == 1 and isinstance(fused[0], fused_cls)
+        else:
+            self._assert_declined(fused, ops, fused_cls)
+
+    def test_act_func_mapping(self) -> None:
+        """Activations map to cuDNN act funcs; GeGLU's linear offset passes through."""
+        act_funcs = grouped_mlp_module._bf16_glu_act_funcs
+        assert act_funcs(te.ops.ScaledSwiGLU(glu_interleave_size=32)) == ("swiglu", "dswiglu", 0.0)
+        assert act_funcs(te.ops.ScaledClampedQGeGLU(glu_interleave_size=32)) == (
+            "geglu",
+            "dgeglu",
+            pytest.approx(1.0),
+        )
+        offset_geglu = te.ops.ScaledClampedQGeGLU(glu_interleave_size=32, glu_linear_offset=0.5)
+        assert act_funcs(offset_geglu) == ("geglu", "dgeglu", pytest.approx(0.5))
+
+    def test_declines_misaligned_dimensions(self, monkeypatch) -> None:
+        """Dimensions the constructor would reject (not 64-aligned) decline instead."""
+        for kwargs in ({"ffn_hidden": 96}, {"in_features": 96}):
+            ops = _bf16_mlp_ops(**kwargs)
+            fused, fused_cls = self._fuse(monkeypatch, ops, None)
+            self._assert_declined(fused, ops, fused_cls, str(kwargs))
+
+    def test_declines_wrong_glu_interleave_size(self, monkeypatch) -> None:
+        """The GLU epilogue only supports 32-wide gate/up interleaving."""
+        ops = _bf16_mlp_ops(activation=te.ops.ScaledSwiGLU(glu_interleave_size=64))
+        fused, fused_cls = self._fuse(monkeypatch, ops, None)
+        self._assert_declined(fused, ops, fused_cls)
+
+    @pytest.mark.parametrize("split_alignment", (None, 128))
+    def test_declines_split_alignment_below_256(self, monkeypatch, split_alignment) -> None:
+        """Both GroupedLinear ops must declare 256-aligned splits."""
+        ops = _bf16_mlp_ops()
+        ops[0].split_alignment = split_alignment
+        with pytest.warns(UserWarning, match="split_alignment.*divisible by 256"):
+            fused, fused_cls = self._fuse(monkeypatch, ops, None)
+        self._assert_declined(fused, ops, fused_cls)
+
+    def test_forward_rejects_unaligned_token_count(self, monkeypatch) -> None:
+        """A token count that is not 256-aligned raises."""
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        monkeypatch.setattr(fused_cls, "is_supported", classmethod(lambda cls: True))
+        op = fused_cls.__new__(fused_cls)
+        with pytest.raises(ValueError, match="256"):
+            op._check_token_alignment(300)
+        op._check_token_alignment(512)  # must not raise
+
+    @pytest.mark.parametrize("accumulate", (False, True))
+    def test_wgrad_passes_only_bf16_backend_kwargs(self, accumulate: bool) -> None:
+        """The wgrad sends BF16-backend kwargs only and forwards the accumulate flag.
+
+        cuDNN raises on ``descriptor_workspace`` for the BF16 backend, and scale factors
+        would select the block-scaled backend. A fake kernel records the call.
+        """
+        captured = {}
+
+        def fake_wgrad_kernel(**kwargs):
+            captured.update(kwargs)
+
+        num_groups, out_features, in_features, tokens = 2, 64, 32, 512
+        x = torch.randn(tokens, in_features, dtype=torch.bfloat16, device="cuda")
+        dy = torch.randn(tokens, out_features, dtype=torch.bfloat16, device="cuda")
+        wgrad = types.SimpleNamespace(
+            rowwise_data=torch.empty(
+                num_groups * out_features * in_features, dtype=torch.bfloat16, device="cuda"
+            )
+        )
+        offsets = torch.tensor([256, 512], dtype=torch.int32, device="cuda")
+        grouped_mlp_module._bf16_cudnn_wgrad(
+            x,
+            dy,
+            wgrad,
+            weight_shape=(out_features, in_features),
+            offsets=offsets,
+            accumulate=accumulate,
+            wgrad_kernel_fn=fake_wgrad_kernel,
+            single_grouped_weight=True,
+            num_groups=num_groups,
+            current_stream=0,
+        )
+
+        assert "descriptor_workspace" not in captured
+        assert captured["sfa_tensor"] is None and captured["sfb_tensor"] is None
+        assert captured["accumulate_on_output"] is accumulate
+        assert captured["output_mode"] == "dense"
+        assert tuple(captured["a_tensor"].shape) == (out_features, tokens)
+        assert tuple(captured["b_tensor"].shape) == (tokens, in_features)
+        assert tuple(captured["wgrad_tensor"].shape) == (num_groups, out_features, in_features)
+
+    @pytest.mark.parametrize("single_grouped_weight", (False, True))
+    @pytest.mark.parametrize("accumulate", (False, True))
+    def test_wgrad_zero_tokens(self, single_grouped_weight: bool, accumulate: bool) -> None:
+        """With no tokens the wgrad is zero: fresh outputs become zero, accumulated ones stay."""
+
+        def wgrad_kernel_must_not_run(**kwargs):
+            raise AssertionError("no wgrad kernel launch for zero tokens")
+
+        num_groups, out_features, in_features = 2, 64, 32
+        buffer = torch.full(
+            (num_groups, out_features, in_features), 3.0, dtype=torch.bfloat16, device="cuda"
+        )
+        if single_grouped_weight:
+            wgrad = types.SimpleNamespace(rowwise_data=buffer.view(-1))
+        else:
+            wgrad = [buffer[idx] for idx in range(num_groups)]
+        x = torch.empty(0, in_features, dtype=torch.bfloat16, device="cuda")
+        dy = torch.empty(0, out_features, dtype=torch.bfloat16, device="cuda")
+        grouped_mlp_module._bf16_cudnn_wgrad(
+            x,
+            dy,
+            wgrad,
+            weight_shape=(out_features, in_features),
+            offsets=torch.zeros(num_groups, dtype=torch.int32, device="cuda"),
+            accumulate=accumulate,
+            wgrad_kernel_fn=wgrad_kernel_must_not_run,
+            single_grouped_weight=single_grouped_weight,
+            num_groups=num_groups,
+        )
+        expected = torch.full_like(buffer, 3.0) if accumulate else torch.zeros_like(buffer)
+        torch.testing.assert_close(buffer, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("single_grouped_weight", (False, True))
+    def test_dgrad_weight_is_n_major_without_copy(self, single_grouped_weight: bool) -> None:
+        """Dgrads read the stored weights N-major: packed as-is, per-expert via pointers."""
+        num_groups, in_features, out_features = 3, 64, 128
+        fc = te.ops.GroupedLinear(
+            num_groups,
+            in_features,
+            out_features,
+            bias=False,
+            device="cuda",
+            dtype=torch.bfloat16,
+            single_grouped_weight=single_grouped_weight,
+        )
+        kwargs = grouped_mlp_module._bf16_dgrad_weight_kwargs(fc, num_groups, torch.device("cuda"))
+        assert kwargs["b_major"] == "n"
+        if single_grouped_weight:
+            assert set(kwargs) == {"b_tensor", "b_major"}
+            b = kwargs["b_tensor"]
+            assert tuple(b.shape) == (num_groups, out_features, in_features)
+            assert b.is_contiguous()
+            assert b.data_ptr() == fc.weight.rowwise_data.data_ptr()
+        else:
+            assert "b_tensor" not in kwargs
+            assert kwargs["n"] == in_features
+            ptrs = kwargs["b_ptrs"].tolist()
+            assert ptrs == [getattr(fc, f"weight{idx}").data_ptr() for idx in range(num_groups)]
+
+    def test_distributed_weight_matching(self, monkeypatch) -> None:
+        """Distributed weights fuse unless only one of FC1/FC2 is distributed.
+
+        Packed distributed weights and delayed wgrad still fuse: the fused op and the
+        shared wgrad code raise for them, and delayed wgrad can be toggled at runtime.
+        """
+
+        def mark_distributed(*weights):
+            ids = {id(w) for w in weights}
+            monkeypatch.setattr(grouped_mlp_module, "is_distributed_weight", lambda w: id(w) in ids)
+
+        ops = _bf16_mlp_ops(num_groups=2)
+        mark_distributed(ops[0].weight0, ops[2].weight0)
+        fused, fused_cls = self._fuse(monkeypatch, ops, None)
+        assert len(fused) == 1 and isinstance(fused[0], fused_cls)
+
+        mark_distributed(ops[0].weight0)
+        fused, fused_cls = self._fuse(monkeypatch, ops, None)
+        self._assert_declined(fused, ops, fused_cls, "FC1/FC2 distributed mismatch")
+
+        ops = _bf16_mlp_ops(num_groups=2, delay_wgrad_compute=True)
+        mark_distributed(ops[0].weight0, ops[2].weight0)
+        fused, fused_cls = self._fuse(monkeypatch, ops, None)
+        assert len(fused) == 1 and isinstance(fused[0], fused_cls)
+
+        ops = _bf16_mlp_ops(num_groups=2, single_grouped_weight=True)
+        mark_distributed(ops[0].weight, ops[2].weight)
+        fused, fused_cls = self._fuse(monkeypatch, ops, None)
+        assert len(fused) == 1 and isinstance(fused[0], fused_cls)
+
+    def test_distributed_packed_weight_raises(self, monkeypatch) -> None:
+        """A packed distributed weight raises before any GEMM could read the shard."""
+        ops = _bf16_mlp_ops(num_groups=2, single_grouped_weight=True)
+        monkeypatch.setattr(
+            grouped_mlp_module, "is_distributed_weight", lambda w: w is ops[0].weight
+        )
+        with pytest.raises(RuntimeError, match="single_grouped_weight=False"):
+            grouped_mlp_module._bf16_materialize_distributed(ops[0], for_backward=False)
+        assert grouped_mlp_module._bf16_materialize_distributed(ops[2], for_backward=False) is None
+
+    def test_distributed_weight_dispatch(self) -> None:
+        """Every GEMM uses gathered weights and wgrads are finalized into main_grad.
+
+        Matches the fused op on full weights: y and dx bit-exact, dprob within atomics
+        noise, and each shard's ``main_grad`` equal to its rows of the full wgrad.
+        """
+        self._skip_unless_bf16_fusion()
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        torch.manual_seed(0)
+        num_groups = 2
+        ref_ops = _bf16_mlp_ops(num_groups=num_groups)
+        ops = _bf16_mlp_ops(num_groups=num_groups)
+        for fc, ref_fc in ((ops[0], ref_ops[0]), (ops[2], ref_ops[2])):
+            fc.load_state_dict(ref_fc.state_dict())
+        leaders = [_shard_grouped_linear(ops[0]), _shard_grouped_linear(ops[2])]
+        split_sizes, x_ref, probs_ref = _bf16_mlp_inputs(ops, num_groups)
+        dy = torch.randn(x_ref.shape[0], ops[2].out_features, dtype=torch.bfloat16, device="cuda")
+
+        outs = []
+        for m in (te.ops.Sequential(*ops), te.ops.Sequential(*ref_ops)):
+            x = x_ref.clone().requires_grad_(True)
+            probs = probs_ref.clone().requires_grad_(True)
+            y = m(x, split_sizes, probs, split_sizes)
+            y.backward(dy)
+            assert isinstance(m._module_groups[0]._forward_ops[0][0], fused_cls)
+            outs.append((y, x.grad, probs.grad))
+
+        for leader in leaders:
+            assert leader.calls == {"fwd": 1, "bwd": 1, "finalize": 1}
+        (y, dx, dprobs), (y_ref, dx_ref, dprobs_ref) = outs
+        torch.testing.assert_close(y, y_ref, rtol=0, atol=0)
+        torch.testing.assert_close(dx, dx_ref, rtol=0, atol=0)
+        torch.testing.assert_close(dprobs, dprobs_ref, **dtype_tols(torch.bfloat16))
+        for fc, ref_fc in ((ops[0], ref_ops[0]), (ops[2], ref_ops[2])):
+            for idx in range(num_groups):
+                shard = getattr(fc, f"weight{idx}")
+                ref_grad = getattr(ref_fc, f"weight{idx}").grad
+                assert shard.grad_added_to_main_grad is True
+                # Distributed wgrads are computed in main_grad's dtype (FP32) before the
+                # reduce-scatter, so they match the BF16 reference once rounded to BF16.
+                torch.testing.assert_close(
+                    shard.main_grad.bfloat16(), ref_grad[: shard.shape[0]], rtol=0, atol=0
+                )
+
+    @pytest.mark.parametrize(
+        "fc1_scale_bias,fc2_scale_bias,should_fuse",
+        ((False, True, True), (True, False, False), (True, True, False)),
+    )
+    def test_scale_bias_matching(
+        self, monkeypatch, fc1_scale_bias, fc2_scale_bias, should_fuse
+    ) -> None:
+        """FC2 scale_bias fuses; FC1 scale_bias (bias scaled before GLU) declines."""
+        ops = _bf16_mlp_ops(
+            num_groups=2, bias=True, fc1_scale_bias=fc1_scale_bias, fc2_scale_bias=fc2_scale_bias
+        )
+        fused, fused_cls = self._fuse(monkeypatch, ops, None)
+        if should_fuse:
+            assert len(fused) == 1 and isinstance(fused[0], fused_cls)
+        else:
+            self._assert_declined(fused, ops, fused_cls)
+
+    def test_scale_bias_separate_scales(self) -> None:
+        """FC2 scale_bias with scales distinct from the activation's probs.
+
+        Compared against the unfused ops. The large FC2 bias makes ``bias * scale``
+        dominate, so a mis-wired scale (ones, or the activation probs) fails.
+        """
+        self._skip_unless_bf16_fusion()
+        torch.manual_seed(0)
+        num_groups = 2
+        ops = _bf16_mlp_ops(num_groups=num_groups, bias=True, fc2_scale_bias=True)
+        ref_ops = _bf16_mlp_ops(num_groups=num_groups, bias=True, fc2_scale_bias=True)
+        with torch.no_grad():
+            for idx in range(num_groups):
+                getattr(ops[0], f"bias{idx}").normal_()
+                getattr(ops[2], f"bias{idx}").normal_(std=4.0)
+        for fc, ref_fc in ((ops[0], ref_ops[0]), (ops[2], ref_ops[2])):
+            ref_fc.load_state_dict(fc.state_dict())
+        split_sizes, x0, probs0 = _bf16_mlp_inputs(ops, num_groups)
+        fc2_scales0 = torch.rand(x0.shape[0], dtype=torch.bfloat16, device="cuda")
+        dy = torch.randn(x0.shape[0], ops[2].out_features, dtype=torch.bfloat16, device="cuda")
+
+        def run(model):
+            x = x0.clone().requires_grad_(True)
+            probs = probs0.clone().requires_grad_(True)
+            fc2_scales = fc2_scales0.clone().requires_grad_(True)
+            y = model(x, split_sizes, probs, split_sizes, fc2_scales)
+            y.backward(dy)
+            return model, (y, x.grad, probs.grad, fc2_scales.grad)
+
+        model, out = run(te.ops.Sequential(*ops))
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        assert isinstance(model._module_groups[0]._forward_ops[0][0], fused_cls)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(
+                OperationFuser,
+                "forward_backward_fusion_functions",
+                [
+                    f
+                    for f in OperationFuser.forward_backward_fusion_functions
+                    if f is not grouped_mlp_module.fuse_bf16_ops
+                ],
+            )
+            ref_model, ref_out = run(te.ops.Sequential(*ref_ops))
+        assert not isinstance(ref_model._module_groups[0]._forward_ops[0][0], fused_cls)
+
+        tols = {"rtol": 0.125, "atol": 0.25}  # BF16 GEMMs, as in test_grouped_mlp
+        for name, value, ref in zip(("y", "dx", "dprobs", "dscales"), out, ref_out):
+            assert value is not None, f"{name} is missing"
+            assert_close(value, ref, **tols, msg=lambda m, n=name: f"{n}: {m}")
+        # FC2's dbias uses the same reduction kernel in both paths.
+        for fc, ref_fc, bias_tols in (
+            (ops[0], ref_ops[0], tols),
+            (ops[2], ref_ops[2], dtype_tols(torch.bfloat16)),
+        ):
+            for idx in range(num_groups):
+                assert_close(
+                    getattr(fc, f"bias{idx}").grad,
+                    getattr(ref_fc, f"bias{idx}").grad,
+                    **bias_tols,
+                )
+
+    def test_scale_bias_refuses_determinism(self, monkeypatch) -> None:
+        """FC2 scale_bias reduces dscales with atomics, even with a unit activation scale."""
+        self._skip_unless_bf16_fusion()
+        ops = _bf16_mlp_ops(num_groups=1, bias=True, fc2_scale_bias=True)
+        ops[1]._grouped_mlp_unit_activation_scale = True
+        model = te.ops.Sequential(*ops)
+        split_sizes, x, _ = _bf16_mlp_inputs(ops, num_groups=1)
+        probs = torch.ones(x.shape[0], dtype=torch.bfloat16, device="cuda")
+        fc2_scales = torch.rand(x.shape[0], dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        y = model(x.requires_grad_(True), split_sizes, probs, split_sizes, fc2_scales)
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        assert isinstance(model._module_groups[0]._forward_ops[0][0], fused_cls)
+        monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
+        with pytest.raises(RuntimeError, match="dscales"):
+            y.backward(torch.ones_like(y))
+
+    def test_delayed_wgrad_runs_on_the_backward_dw_stream(self, monkeypatch) -> None:
+        """A delayed wgrad launches on the stream current at ``backward_dw()``."""
+        self._skip_unless_bf16_fusion()
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        wgrad_kernel = fused_cls.grouped_gemm_wgrad_kernel()
+        launch_streams = []
+
+        def recording_wgrad_kernel(**kwargs):
+            launch_streams.append(kwargs["current_stream"])
+            return wgrad_kernel(**kwargs)
+
+        monkeypatch.setattr(
+            fused_cls, "grouped_gemm_wgrad_kernel", classmethod(lambda cls: recording_wgrad_kernel)
+        )
+        ops = _bf16_mlp_ops(num_groups=2, delay_wgrad_compute=True)
+        model = te.ops.Sequential(*ops)
+        split_sizes, x, probs = _bf16_mlp_inputs(ops, num_groups=2)
+        y = model(x.requires_grad_(True), split_sizes, probs, split_sizes)
+        assert isinstance(model._module_groups[0]._forward_ops[0][0], fused_cls)
+        y.backward(torch.ones_like(y))
+        assert not launch_streams, "wgrad must be deferred until backward_dw()"
+
+        side_stream = torch.cuda.Stream()
+        side_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side_stream):
+            ops[0].backward_dw()
+            ops[2].backward_dw()
+        torch.cuda.current_stream().wait_stream(side_stream)
+        assert launch_streams == [side_stream.cuda_stream] * 2
+
+    @pytest.mark.parametrize(
+        "autocast_dtype,should_fuse",
+        ((None, True), (torch.bfloat16, True), (torch.float16, False)),
+        ids=("no_autocast", "bf16_autocast", "fp16_autocast"),
+    )
+    def test_autocast_dtype_matching(self, monkeypatch, autocast_dtype, should_fuse) -> None:
+        """BF16 weights fuse unless autocast computes in another dtype (fresh matcher)."""
+        ops = _bf16_mlp_ops(num_groups=2)
+        if autocast_dtype is None:
+            fused, fused_cls = self._fuse(monkeypatch, ops, None)
+        else:
+            with torch.autocast("cuda", dtype=autocast_dtype):
+                fused, fused_cls = self._fuse(monkeypatch, ops, None)
+        if should_fuse:
+            assert len(fused) == 1 and isinstance(fused[0], fused_cls)
+        else:
+            self._assert_declined(fused, ops, fused_cls)
+
+    def test_fp16_autocast_falls_back_on_first_selection(self) -> None:
+        """A module first run under FP16 autocast runs the unfused ops."""
+        self._skip_unless_bf16_fusion()
+        ops = _bf16_mlp_ops(num_groups=2)
+        model = te.ops.Sequential(*ops)
+        split_sizes, x, probs = _bf16_mlp_inputs(ops, num_groups=2)
+        with torch.autocast("cuda", dtype=torch.float16):
+            y = model(x, split_sizes, probs, split_sizes)
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        assert not any(isinstance(op, fused_cls) for op, _ in model._module_groups[0]._forward_ops)
+        assert torch.isfinite(y).all()
+
+    def test_cached_fusion_raises_on_later_fp16_autocast(self) -> None:
+        """Fusion cached under BF16 autocast stays, so a later FP16 step hits the clear error."""
+        self._skip_unless_bf16_fusion()
+        ops = _bf16_mlp_ops(num_groups=2)
+        model = te.ops.Sequential(*ops)
+        split_sizes, x, probs = _bf16_mlp_inputs(ops, num_groups=2)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            model(x, split_sizes, probs, split_sizes)
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        assert isinstance(model._module_groups[0]._forward_ops[0][0], fused_cls)
+        with torch.autocast("cuda", dtype=torch.float16):
+            with pytest.raises(RuntimeError, match="autocast dtype changes"):
+                model(x, split_sizes, probs, split_sizes)
+
+    def test_strided_fp32_scales(self) -> None:
+        """Strided FP32 activation probs and FC2 scales match contiguous ones, fwd and bwd.
+
+        cuDNN needs contiguous canonical probs, and ``.to(float32)`` does not copy FP32
+        inputs, so a column of a ``[tokens, top_k]`` tensor must be made contiguous.
+        """
+        self._skip_unless_bf16_fusion()
+        torch.manual_seed(0)
+        num_groups = 2
+        ops = _bf16_mlp_ops(num_groups=num_groups, bias=True, fc2_scale_bias=True)
+        ref_ops = _bf16_mlp_ops(num_groups=num_groups, bias=True, fc2_scale_bias=True)
+        with torch.no_grad():
+            for idx in range(num_groups):
+                getattr(ops[0], f"bias{idx}").normal_()
+                getattr(ops[2], f"bias{idx}").normal_()
+        for fc, ref_fc in ((ops[0], ref_ops[0]), (ops[2], ref_ops[2])):
+            ref_fc.load_state_dict(fc.state_dict())
+        split_sizes, x0, _ = _bf16_mlp_inputs(ops, num_groups)
+        total_tokens = x0.shape[0]
+        probs_2d = torch.rand(total_tokens, 2, dtype=torch.float32, device="cuda")
+        scales_2d = torch.rand(total_tokens, 2, dtype=torch.float32, device="cuda")
+        dy = torch.randn(total_tokens, ops[2].out_features, dtype=torch.bfloat16, device="cuda")
+
+        def run(model, strided):
+            x = x0.clone().requires_grad_(True)
+            probs_base = probs_2d.clone().requires_grad_(True)
+            scales_base = scales_2d.clone().requires_grad_(True)
+            if strided:
+                probs, scales = probs_base[:, 0], scales_base[:, 1]
+                assert not probs.is_contiguous() and not scales.is_contiguous()
+            else:
+                probs = probs_base[:, 0].detach().clone().requires_grad_(True)
+                scales = scales_base[:, 1].detach().clone().requires_grad_(True)
+            y = model(x, split_sizes, probs, split_sizes, scales)
+            y.backward(dy)
+            dprobs = probs_base.grad[:, 0] if strided else probs.grad
+            dscales = scales_base.grad[:, 1] if strided else scales.grad
+            return model, (y, x.grad, dprobs, dscales)
+
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        model, out = run(te.ops.Sequential(*ops), strided=True)
+        ref_model, ref_out = run(te.ops.Sequential(*ref_ops), strided=False)
+        for m in (model, ref_model):
+            assert isinstance(m._module_groups[0]._forward_ops[0][0], fused_cls)
+
+        y, dx, dprobs, dscales = out
+        y_ref, dx_ref, dprobs_ref, dscales_ref = ref_out
+        torch.testing.assert_close(y, y_ref, rtol=0, atol=0)
+        torch.testing.assert_close(dx, dx_ref, rtol=0, atol=0)
+        # dprob and dscales are reduced with atomics.
+        torch.testing.assert_close(dprobs, dprobs_ref, **dtype_tols(torch.bfloat16))
+        torch.testing.assert_close(dscales, dscales_ref, **dtype_tols(torch.bfloat16))
+        for fc, ref_fc in ((ops[0], ref_ops[0]), (ops[2], ref_ops[2])):
+            for idx in range(num_groups):
+                for name in (f"weight{idx}", f"bias{idx}"):
+                    torch.testing.assert_close(
+                        getattr(fc, name).grad,
+                        getattr(ref_fc, name).grad,
+                        **dtype_tols(torch.bfloat16),
+                        msg=lambda m, n=name: f"{n}: {m}",
+                    )
+
+    def test_zero_token_batch(self, monkeypatch) -> None:
+        """An empty batch skips the cuDNN kernels: empty outputs and zero param grads.
+
+        An expert-parallel rank can receive no tokens; the unfused ops accept that.
+        """
+        self._skip_unless_bf16_fusion()
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        num_groups = 2
+        ops = _bf16_mlp_ops(num_groups=num_groups, bias=True, fc2_scale_bias=True)
+        model = te.ops.Sequential(*ops)
+        split_sizes, x, probs = _bf16_mlp_inputs(ops, num_groups)
+        model(x, split_sizes, probs, split_sizes, probs)  # non-empty step selects the fusion
+        assert isinstance(model._module_groups[0]._forward_ops[0][0], fused_cls)
+
+        def kernel_must_not_run(**kwargs):
+            raise AssertionError("no cuDNN launch for an empty batch")
+
+        for getter in (
+            "grouped_gemm_kernel",
+            "grouped_gemm_activation_kernel",
+            "grouped_gemm_dactivation_kernel",
+        ):
+            monkeypatch.setattr(fused_cls, getter, classmethod(lambda cls: kernel_must_not_run))
+        split_sizes, x, probs = _bf16_mlp_inputs(ops, num_groups, tokens_per_group=0)
+        x.requires_grad_(True)
+        probs.requires_grad_(True)
+        fc2_scales = probs.detach().clone().requires_grad_(True)
+        for param in model.parameters():
+            param.grad = None
+        y = model(x, split_sizes, probs, split_sizes, fc2_scales)
+        assert tuple(y.shape) == (0, ops[2].out_features)
+        y.backward(torch.empty_like(y))
+        for tensor in (x, probs, fc2_scales):
+            assert tuple(tensor.grad.shape) == tuple(tensor.shape)
+        for fc in (ops[0], ops[2]):
+            for idx in range(num_groups):
+                for name in (f"weight{idx}", f"bias{idx}"):
+                    grad = getattr(fc, name).grad
+                    torch.testing.assert_close(grad, torch.zeros_like(grad), rtol=0, atol=0)
+
+    def test_zero_token_batch_allows_determinism(self, monkeypatch) -> None:
+        """An empty batch launches no atomic reduction, so a determinism request runs."""
+        self._skip_unless_bf16_fusion()
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        ops = _bf16_mlp_ops(num_groups=2, bias=True, fc2_scale_bias=True)
+        model = te.ops.Sequential(*ops)
+        split_sizes, x, probs = _bf16_mlp_inputs(ops, num_groups=2)
+        model(x, split_sizes, probs, split_sizes, probs)  # non-empty step selects the fusion
+        assert isinstance(model._module_groups[0]._forward_ops[0][0], fused_cls)
+
+        monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
+        split_sizes, x, probs = _bf16_mlp_inputs(ops, num_groups=2, tokens_per_group=0)
+        probs.requires_grad_(True)
+        fc2_scales = probs.detach().clone().requires_grad_(True)
+        y = model(x.requires_grad_(True), split_sizes, probs, split_sizes, fc2_scales)
+        y.backward(torch.empty_like(y))
+        assert tuple(probs.grad.shape) == (0,) and tuple(fc2_scales.grad.shape) == (0,)
+
+    def test_zero_token_batch_on_first_invocation(self) -> None:
+        """A module whose first call is an empty batch still fuses and runs."""
+        self._skip_unless_bf16_fusion()
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        ops = _bf16_mlp_ops(num_groups=2)
+        model = te.ops.Sequential(*ops)
+        split_sizes, x, probs = _bf16_mlp_inputs(ops, num_groups=2, tokens_per_group=0)
+        y = model(x.requires_grad_(True), split_sizes, probs.requires_grad_(True), split_sizes)
+        assert isinstance(model._module_groups[0]._forward_ops[0][0], fused_cls)
+        assert tuple(y.shape) == (0, ops[2].out_features)
+        y.backward(torch.empty_like(y))
+        assert tuple(x.grad.shape) == tuple(x.shape)
+
+        split_sizes, x, probs = _bf16_mlp_inputs(ops, num_groups=2)  # then a normal step
+        y = model(x, split_sizes, probs, split_sizes)
+        assert tuple(y.shape) == (x.shape[0], ops[2].out_features)
+        assert torch.isfinite(y).all()
+
+    def test_zero_token_batch_distributed(self) -> None:
+        """An empty rank calls the distributed-weight hooks exactly as a non-empty one does.
+
+        Every rank must join the same gathers and reduce-scatters, or the collectives
+        hang. The empty batch contributes a zero wgrad, so main_grad is unchanged.
+        """
+        self._skip_unless_bf16_fusion()
+        num_groups = 2
+        ops = _bf16_mlp_ops(num_groups=num_groups)
+        leaders = [_shard_grouped_linear(ops[0]), _shard_grouped_linear(ops[2])]
+        model = te.ops.Sequential(*ops)
+        split_sizes, x, probs = _bf16_mlp_inputs(ops, num_groups, tokens_per_group=0)
+        y = model(x.requires_grad_(True), split_sizes, probs.requires_grad_(True), split_sizes)
+        fused_cls = grouped_mlp_module.GroupedMLP_CuTeGEMMGLUBf16
+        assert isinstance(model._module_groups[0]._forward_ops[0][0], fused_cls)
+        y.backward(torch.empty_like(y))
+        for leader in leaders:
+            assert leader.calls == {"fwd": 1, "bwd": 1, "finalize": 1}
+        for fc in (ops[0], ops[2]):
+            for idx in range(num_groups):
+                shard = getattr(fc, f"weight{idx}")
+                assert shard.grad_added_to_main_grad is True
+                torch.testing.assert_close(
+                    shard.main_grad, torch.zeros_like(shard.main_grad), rtol=0, atol=0
+                )
+
+    @pytest.mark.parametrize("frozen", ("fc1", "fc2"))
+    def test_frozen_layer_gets_no_weight_grad(self, frozen: str) -> None:
+        """Only trainable layers compute wgrads, even with main_grad fusion.
+
+        The frozen layer has no ``main_grad`` buffer, which a wgrad for it would need.
+        The trainable layer's wgrads must match a run with both layers trainable.
+        """
+        self._skip_unless_bf16_fusion()
+        torch.manual_seed(0)
+        num_groups = 2
+        ops = _bf16_mlp_ops(num_groups=num_groups, accumulate_into_main_grad=True)
+        ref_ops = _bf16_mlp_ops(num_groups=num_groups, accumulate_into_main_grad=True)
+        for fc, ref_fc in ((ops[0], ref_ops[0]), (ops[2], ref_ops[2])):
+            ref_fc.load_state_dict(fc.state_dict())
+        frozen_fc = ops[0] if frozen == "fc1" else ops[2]
+        for fc_ops in (ops, ref_ops):
+            for fc in (fc_ops[0], fc_ops[2]):
+                for idx in range(num_groups):
+                    weight = getattr(fc, f"weight{idx}")
+                    if fc is frozen_fc:
+                        weight.requires_grad_(False)
+                        continue
+                    weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+                    weight.overwrite_main_grad = False
+                    weight.grad_added_to_main_grad = False
+
+        split_sizes, x0, probs = _bf16_mlp_inputs(ops, num_groups)
+        dy = torch.randn(x0.shape[0], ops[2].out_features, dtype=torch.bfloat16, device="cuda")
+        for fc_ops in (ops, ref_ops):
+            y = te.ops.Sequential(*fc_ops)(
+                x0.clone().requires_grad_(True), split_sizes, probs, split_sizes
+            )
+            y.backward(dy)
+
+        trainable = ops[2] if frozen == "fc1" else ops[0]
+        ref_trainable = ref_ops[2] if frozen == "fc1" else ref_ops[0]
+        for idx in range(num_groups):
+            frozen_weight = getattr(frozen_fc, f"weight{idx}")
+            assert frozen_weight.grad is None and not hasattr(frozen_weight, "main_grad")
+            torch.testing.assert_close(
+                getattr(trainable, f"weight{idx}").main_grad,
+                getattr(ref_trainable, f"weight{idx}").main_grad,
+                rtol=0,
+                atol=0,
+            )

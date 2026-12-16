@@ -91,6 +91,8 @@ __global__ void __launch_bounds__(kScanThreads) kernel(KernelArgs args) {
     // after another thread has trapped on invalid split metadata.
     const int64_t split =
         idx < args.num_splits ? load_split_size(args.split_sizes, args.split_sizes_dtype, idx) : 0;
+    block_scan[tid] = split;
+    bool invalid = idx < args.num_splits && split < 0;
     if (args.split_alignment > 1) {
       const size_t alignment_mask = args.split_alignment - 1;
       bool misaligned;
@@ -99,17 +101,16 @@ __global__ void __launch_bounds__(kScanThreads) kernel(KernelArgs args) {
       } else {
         misaligned = static_cast<size_t>(split) % args.split_alignment != 0;
       }
-      const bool invalid = idx < args.num_splits && (split < 0 || misaligned);
-      if (__syncthreads_or(invalid)) {
-        if (tid == 0) {
-          NVTE_DEVICE_ERROR("Grouped split size is not divisible by split_alignment.");
-          __trap();  // NVTE_DEVICE_ERROR's assert is compiled out of release builds.
-        }
-        return;
-      }
+      invalid |= misaligned;
     }
-    block_scan[tid] = split;
-    __syncthreads();
+    if (__syncthreads_or(invalid)) {
+      if (tid == 0) {
+        NVTE_DEVICE_ERROR(
+            "Grouped split size must be nonnegative and divisible by split_alignment.");
+        __trap();  // NVTE_DEVICE_ERROR's assert is compiled out of release builds.
+      }
+      return;
+    }
 
     // Prefix sum in shared memory
     for (size_t offset = 1; offset < kScanThreads; offset <<= 1) {
@@ -250,18 +251,11 @@ void nvte_splits_to_offsets_2d(const NVTETensor first_dims, const NVTETensor las
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 
-void nvte_splits_to_offsets_multi(NVTETensor split_sizes, NVTETensor *outputs,
-                                  const int64_t *strides, const int *include_leading_zero,
-                                  size_t num_outputs, cudaStream_t stream) {
-  nvte_splits_to_offsets_multi_v2(split_sizes, 1, outputs, strides, include_leading_zero,
-                                  num_outputs, stream);
-}
-
-void nvte_splits_to_offsets_multi_v2(NVTETensor split_sizes, size_t split_alignment,
-                                     NVTETensor *outputs, const int64_t *strides,
-                                     const int *include_leading_zero, size_t num_outputs,
-                                     cudaStream_t stream) {
-  NVTE_API_CALL(nvte_splits_to_offsets_multi_v2);
+void nvte_splits_to_offsets_multi(NVTETensor split_sizes, size_t split_alignment,
+                                  NVTETensor *outputs, const int64_t *strides,
+                                  const int *include_leading_zero, size_t num_outputs,
+                                  cudaStream_t stream) {
+  NVTE_API_CALL(nvte_splits_to_offsets_multi);
   using namespace transformer_engine;
   namespace s2o = transformer_engine::splits_to_offsets;
 
